@@ -7,6 +7,150 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-05
+
+A full correctness audit against the current Bitbucket Cloud API. Several
+commands were calling endpoints or filters the API does not support and were
+silently acting on the wrong data; those are fixed below. Contract changes
+(JSON shapes, exit codes, defaults) are listed under **Changed**.
+
+### Removed
+
+- **`bbr issue`.** Bitbucket Cloud removed its issue tracker (UI and API) on
+  2026-08-20. Every `bbr issue` subcommand now exits 1 with an explanation and
+  sends no request; the group is hidden from help. `repo create
+  --enable-issues` is a usage error, and the `issue` JSON schema is gone.
+- **`bbr deploy trigger` and `bbr deploy rollback`.** They used an endpoint
+  the public API does not serve, so they always failed with 404. They now fail
+  before any request and point to running the deployment pipeline with
+  `bbr ci trigger`; both are hidden from help.
+
+### Security
+
+- `--notify command=...` no longer splices API-controlled text (step and
+  branch names) into the shell command. `%m` expands to a quote-aware
+  reference to `BBR_NOTIFY_MESSAGE`, so a step named `$(...)` cannot run.
+- Terminal sanitizing drops private-parameter CSI sequences (`ESC[>…m`,
+  `ESC[?…m`) and now also covers error messages, log lines, confirmation
+  prompts, the PR picker, batch plan tables and `status --watch`.
+- `BITBUCKET_API_BASE` is validated with the same URL parser the HTTP client
+  uses, so a backslash can no longer pass a remote host off as loopback.
+- Branch names that git would read as a refspec (`+main`, `a:b`) are
+  rejected before any push or fetch.
+- Self-update validates release tags before comparing or printing them and
+  installs only a regular, non-empty `bbr` file from the archive.
+- Slack export escapes `&`, `<` and `>`, so a PR title cannot ping a channel.
+- Updated transitive dependencies to clear RUSTSEC advisories: `quinn-udp`
+  0.5.16 (RUSTSEC-2026-0538) and `url` 2.5.9 (RUSTSEC-2026-0592).
+
+### Fixed
+
+- **Pipelines.** Branch filters used a `q=` query the pipelines endpoint
+  ignores, so `ci status/watch/logs/tail/rerun`, `status` and `open` acted on
+  the newest pipeline of *any* branch; they now use `target.ref_name`. Build
+  numbers are fetched directly (`ci compare 41 42` compared build #1 with
+  itself). `ci rerun` and `batch rerun-failed` start a new pipeline on the
+  original target (the `/rerun` endpoint does not exist). `ci tests` uses the
+  `test_reports/test_cases` path. The failure excerpt fetches only the last
+  64 KiB instead of everything after the first 64 KiB. Logs containing
+  non-UTF-8 bytes stream instead of failing or stalling. `ci tail` prints a
+  finished step's final unterminated line. Watches stop when the pipeline
+  disappears, on auth errors, or after 10 consecutive poll failures. A bare
+  `--notify` rings the bell as documented, a huge `--wait-timeout` no longer
+  panics, parallel-step tags and the failing-step choice are correct, and
+  `ci compare` reports fetch errors instead of empty results.
+- **Schedules.** `--cron` takes the API's 7-field Quartz format (the old
+  5-field example was rejected), `schedules update` only toggles `enabled`
+  (all the API allows), and the default selector names the branch.
+- **Deployments.** Results are read from `state.status` of `COMPLETED`
+  deployments, so `deploy view --wait` ends on success and exits 5 on
+  failure. A wait timeout exits 1, `--wait-timeout 0` means no limit, and a
+  transient poll error no longer aborts the wait.
+- **Pull requests.** Participant identity is read from `participants[].user`,
+  so approvals, pending reviewers and changes-requested are correct in
+  `pr merge-check`, `status`, the dashboard and `batch`. `pr list` never asks
+  for more than 50 per page (100 was rejected and the fallback dropped
+  reviewer data); `--author`/`--reviewer` take an account UUID or account id
+  (filtered server-side) or a name (matched client-side), where the old
+  display-name filter always failed; `--state all` is one server-sorted
+  listing. `pr merge` handles merge queues (`202 Accepted`) by polling.
+  `pr approve --message` approves before commenting. `pr conflicts` reports
+  the API's `scenario`. `pr diff --raw` and piped `pr patch` are byte-exact,
+  including files that are not UTF-8.
+- **`pr checkout`.** Its branch-existence check could never succeed, so
+  checking out an already-present branch failed. It now fast-forwards an
+  existing branch, tracks `origin/<branch>`, checks fork PRs out as `pr-<id>`
+  (a fork's `main` can no longer move yours), and refuses PRs whose fork was
+  deleted instead of fetching an unrelated branch from `origin`. Fork PRs that
+  reuse a branch name no longer match the current branch's PR.
+- **Diff engine.** `--raw -- PATH` keeps CRLF and every byte; `--file` cuts
+  the original text instead of rebuilding it (modes, empty files and
+  mode-only changes survive); each side of a `diff --git` header is parsed
+  independently and `rename from/to` wins; `#` and `//` comments no longer
+  colour the following lines; binary detection handles empty and copied
+  files; `--side-by-side --wrap` wraps; very long lines no longer stall
+  rendering; blank context lines keep line numbers right; pathspecs support
+  `.`, `**/` matching zero directories, and `:!`/`:(exclude)`.
+- **Stacks.** The untracked `.bbr/stack.toml` no longer counts as a dirty
+  tree. `stack rebase` uses `--fork-point`, so restacking after amending a
+  parent no longer conflicts. `stack abort` completes even when a local
+  branch has unmerged commits (it is kept and reported) and works on a
+  detached HEAD.
+- **Batch.** `cleanup-merged-branches` matched Bitbucket's abbreviated PR
+  hashes against full branch SHAs and never selected anything; it now scans
+  every branch, protects the repository's main branch and open-PR
+  destinations, and deletes local branches only in the matching checkout.
+  `merge-approved` plans only PRs that pass the pre-merge check, ignores the
+  author's own approval, and keeps source branches unless asked.
+- **Status and dashboard.** `status --watch` redraws without leftover text
+  and survives transient git errors. The dashboard matches you by account
+  UUID, needs only a workspace, and refreshes its repository cache hourly.
+- **Code search.** Migrated to `POST /workspaces/{ws}/codesearch` (the old
+  endpoint was removed on 2026-11-15); snippets are shown and it works
+  outside a repository.
+- **Repositories and workspaces.** `repo branches` lists newest first,
+  `repo commits` defaults to the checked-out branch, `repo permissions` shows
+  group names, `workspace list --role admin` filters correctly, reviewer IDs
+  accept UUIDs and account ids (usernames get a clear error), `webhook update`
+  validates events, `src cat` writes binary files byte-for-byte, and
+  `repo audit` covers every repository and reports unknown (not "missing")
+  settings when a fetch fails.
+- **Git and auth.** Remotes on `ssh.bitbucket.org`, Bitbucket's new Git-over-SSH
+  host, are recognized. `commit status set` works on a detached HEAD and
+  sends the full SHA. Setting only one of `BITBUCKET_USERNAME`/`BITBUCKET_TOKEN`
+  warns instead of silently using the credentials file.
+- **CLI and config.** `completion --install` appends instead of rewriting the
+  rc file (a non-UTF-8 `.bashrc` was replaced) and re-runs `compinit` for zsh.
+  Config and credential saves keep symlinks. `--color always` works when
+  piped and beats `NO_COLOR`. `config set workspace` is now used as a
+  fallback workspace. `BBR_NO_INTERACTIVE` is honored by confirmation prompts
+  and `BBR_QUIET` works. `bbr api` accepts lowercase methods and prints
+  non-JSON bodies. Server errors (5xx) show the server's message, and removed
+  endpoints (HTTP 410) are explained. The update notice is skipped under
+  `--json`, `--quiet` or a non-terminal stderr. `bbr update` no longer
+  refuses `/usr/local/bin` installs made by `install.sh`. Doctor columns
+  align, pagers render colors (`LESS=FRX`), prompts no longer read `??`, and
+  Windows gets the real terminal width and clean broken-pipe handling.
+
+### Changed
+
+- `pr diff --json`: added files report `old_path: ""` and deleted files
+  `new_path: ""`, as documented. `--name-status` prints renames as
+  `R<TAB>old<TAB>new`, like git.
+- `status --json` and bare `bbr --json` always include `pr`, `open_prs` and
+  `pipeline` (`null`/`[]` when absent), as documented.
+- `pr checkout --json`: `branch` is the local branch; `source_branch` is new.
+- `deploy list/view --json`: `state` is `SUCCESSFUL`/`FAILED`/`STOPPED`
+  instead of `COMPLETED`, and `last_update` is the full timestamp.
+- `pr stack abort --json` adds `branches_kept`; `workspace list --json` adds
+  `administrator`; `repo permissions --json` groups use `name`/`slug`/
+  `full_slug`; `repo audit --json` counts are `null` when unknown;
+  `config path --json` reports only the two paths.
+- `repo create` makes **private** repositories by default; pass `--public`.
+- Exit codes: invalid branch names, config keys, themes, schema and context
+  names, and `bbr api` misuse exit 64 (usage); a missing context and HTTP 410
+  exit 3; a `deploy view --wait` timeout exits 1.
+
 ## [0.4.1] - 2026-10-21
 
 ### Security
@@ -1527,7 +1671,8 @@ GitHub release is marked as a pre-release because its Linux archives and
 - Credentials file opened with mode `0o600` at creation time on Unix, closing TOCTOU window.
 - No system keyring dependency (avoids 671 MB texlive pull).
 
-[Unreleased]: https://github.com/themankindproject/bbr/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/themankindproject/bbr/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/themankindproject/bbr/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/themankindproject/bbr/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/themankindproject/bbr/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/themankindproject/bbr/compare/v0.3.1...v0.3.2
