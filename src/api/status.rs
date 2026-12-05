@@ -49,6 +49,7 @@ impl BitbucketClient {
     ) -> Result<Vec<BuildStatus>> {
         // Commit statuses are paginated; the first page cut off at 100 when a
         // commit had many CI systems reporting.
+        let commit = super::url_encode(commit);
         let path = format!("/repositories/{workspace}/{slug}/commit/{commit}/statuses?pagelen=100");
         self.fetch_all_pages(&path, usize::MAX).await
     }
@@ -61,6 +62,8 @@ impl BitbucketClient {
         commit: &str,
         body: &BuildStatusRequest,
     ) -> Result<BuildStatus> {
+        // User-supplied: a `/`, `?` or `..` must not change the request target.
+        let commit = super::url_encode(commit);
         let path = format!("/repositories/{workspace}/{slug}/commit/{commit}/statuses/build");
         self.post(&path, body).await
     }

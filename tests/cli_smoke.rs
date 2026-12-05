@@ -19,7 +19,8 @@ fn help_lists_subcommands() {
         .stdout(predicate::str::contains(
             "Deployment and environment operations",
         ))
-        .stdout(predicate::str::contains("Manage repository issues"))
+        // The removed issue tracker is parseable but hidden from help.
+        .stdout(predicate::str::contains("Manage repository issues").not())
         .stdout(predicate::str::contains("Repository webhook management"))
         .stdout(predicate::str::contains("Browse remote source files"));
 }
@@ -808,16 +809,18 @@ fn ci_watch_rejects_bad_notify_value() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn deploy_help_lists_view_rollback() {
+fn deploy_help_lists_view_and_hides_the_unsupported_commands() {
+    // `trigger` and `rollback` cannot work (Bitbucket's API has no way to
+    // start a deployment), so they stay parseable but are not advertised.
     Command::cargo_bin("bbr")
         .unwrap()
         .args(["deploy", "--help"])
         .assert()
         .success()
         .stdout(predicate::str::contains("view"))
-        .stdout(predicate::str::contains("rollback"))
-        .stdout(predicate::str::contains("trigger"))
-        .stdout(predicate::str::contains("list"));
+        .stdout(predicate::str::contains("list"))
+        .stdout(predicate::str::contains("rollback").not())
+        .stdout(predicate::str::contains("trigger").not());
 }
 
 #[test]

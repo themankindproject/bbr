@@ -46,6 +46,11 @@ pub struct UpdateOut {
     pub up_to_date: bool,
     pub release_url: Option<String>,
     pub install_hint: Option<String>,
+    /// `true` when this run replaced the installed binary.
+    pub installed: bool,
+    /// Where the new binary was written (only after an install).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_path: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -116,15 +121,46 @@ fn cache_entry_is_fresh(cache: &UpdateCache, now: u64) -> bool {
 // Version comparison
 // ---------------------------------------------------------------------------
 
+/// Parse a release tag into its numeric components.
+///
+/// Tags come from the network, so only `^v?\d+(\.\d+)*([-+][0-9A-Za-z.+-]+)?$`
+/// is accepted: anything else (control characters, escape sequences, stray
+/// text) is rejected rather than compared or ever printed. A prerelease or
+/// build suffix is validated and then dropped ("1.2.3-beta.1" -> "1.2.3") so
+/// the numeric comparison works and a prerelease never compares higher than
+/// the release it precedes.
 fn parse_version(tag: &str) -> Option<Vec<u64>> {
     let s = tag.strip_prefix('v').unwrap_or(tag);
-    // Drop prerelease/build metadata ("1.2.3-beta.1" -> "1.2.3") so the
-    // numeric comparison below works and prerelease tags never compare
-    // higher than the release they precede.
-    let s = s.split(['-', '+']).next().unwrap_or(s);
-    s.split('.')
-        .map(|p| p.parse::<u64>().ok())
+    let (core, suffix) = match s.find(['-', '+']) {
+        Some(i) => (&s[..i], Some(&s[i + 1..])),
+        None => (s, None),
+    };
+    if let Some(suffix) = suffix {
+        let valid = !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'));
+        if !valid {
+            return None;
+        }
+    }
+    core.split('.')
+        .map(|p| {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            p.parse::<u64>().ok()
+        })
         .collect::<Option<Vec<_>>>()
+}
+
+/// A remote string made safe to print: control characters (including ESC)
+/// become `?` and the length is capped.
+fn printable(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
 }
 
 fn is_newer(latest: &str, current: &str) -> bool {
@@ -271,7 +307,17 @@ async fn fetch_latest_release() -> Result<GithubRelease> {
         )));
     }
 
-    resp.json().await.map_err(BitbucketError::Http)
+    let mut release: GithubRelease = resp.json().await.map_err(BitbucketError::Http)?;
+    // The tag is printed (stderr notice, JSON, release URL) and compared;
+    // refuse anything that is not a plain version before it goes anywhere.
+    release.tag_name = release.tag_name.trim().to_string();
+    if parse_version(&release.tag_name).is_none() {
+        return Err(BitbucketError::Other(format!(
+            "GitHub returned an unrecognized release tag '{}'",
+            printable(&release.tag_name)
+        )));
+    }
+    Ok(release)
 }
 
 // ---------------------------------------------------------------------------
@@ -383,14 +429,29 @@ fn package_manager_owner(exe: &Path) -> Option<&'static str> {
     if lower.contains("/nix/store/") {
         return Some("Nix");
     }
-    // System-wide Unix prefixes are owned by apt/dnf/pacman.
-    if ["/usr/bin/", "/usr/local/bin/", "/bin/", "/snap/"]
+    // System-wide Unix prefixes are owned by apt/dnf/pacman. `/usr/local/bin`
+    // is deliberately absent: distro packages never install there, and
+    // `install.sh` itself uses it when no user directory is writable. A
+    // Homebrew link in it is caught by resolving symlinks (see
+    // [`installed_package_owner`]).
+    if ["/usr/bin/", "/bin/", "/snap/"]
         .iter()
         .any(|p| lower.starts_with(p))
     {
         return Some("your system package manager");
     }
     None
+}
+
+/// [`package_manager_owner`] for the executable as launched and as resolved
+/// through symlinks: on Intel macOS Homebrew exposes `/usr/local/bin/bbr` as a
+/// link into `/usr/local/Cellar/...`.
+fn installed_package_owner(exe: &Path) -> Option<&'static str> {
+    package_manager_owner(exe).or_else(|| {
+        fs::canonicalize(exe)
+            .ok()
+            .and_then(|real| package_manager_owner(&real))
+    })
 }
 
 /// The command a user should run instead of `bbr update`, per channel.
@@ -407,7 +468,7 @@ pub async fn run(g: &GlobalArgs, check_only: bool) -> Result<()> {
     // Fail fast on a package-managed install, before any network work.
     if !check_only {
         if let Ok(exe) = std::env::current_exe() {
-            if let Some(owner) = package_manager_owner(&exe) {
+            if let Some(owner) = installed_package_owner(&exe) {
                 return Err(BitbucketError::Usage(format!(
                     "this bbr was installed by {owner}, so it manages its own updates.\n                       Run `{}` instead.\n                       To force a self-update anyway, reinstall via:\n                         curl -fsSL https://github.com/themankindproject/bbr/raw/main/install.sh | bash",
                     package_manager_hint(owner)
@@ -432,6 +493,8 @@ pub async fn run(g: &GlobalArgs, check_only: bool) -> Result<()> {
             up_to_date: true,
             release_url: None,
             install_hint: None,
+            installed: false,
+            install_path: None,
         };
         let human = render_update(&out);
         return make_formatter(g).print(&out, &human);
@@ -449,6 +512,8 @@ pub async fn run(g: &GlobalArgs, check_only: bool) -> Result<()> {
                 release.tag_name.trim()
             )),
             install_hint: Some("Run `bbr update` to install.".into()),
+            installed: false,
+            install_path: None,
         };
         let human = render_update(&out);
         return make_formatter(g).print(&out, &human);
@@ -468,19 +533,41 @@ pub async fn run(g: &GlobalArgs, check_only: bool) -> Result<()> {
     // download progress flickers.
     loading.finish();
 
-    download_and_install(&release, &latest, g.json, g.quiet).await?;
-
-    let theme = Theme::current();
-    eprintln!("{}  Updated bbr to {latest}", theme.checkmark());
+    let installed_to = download_and_install(&release, &latest, g.json, g.quiet).await?;
 
     write_cache(&UpdateCache {
         last_check_epoch: now_epoch(),
-        latest_version: latest,
+        latest_version: latest.clone(),
         release_url: String::new(),
         failed: false,
     });
 
+    if g.json {
+        let out = install_receipt(current, &latest, &installed_to);
+        return make_formatter(g).print(&out, "");
+    }
+    if !g.quiet {
+        let theme = Theme::current();
+        eprintln!("{}  Updated bbr to {latest}", theme.checkmark());
+    }
+
     Ok(())
+}
+
+/// The `--json` receipt printed after a successful install. `current` is the
+/// version that was running; `latest` is what is now installed.
+fn install_receipt(current: &str, latest: &str, installed_to: &Path) -> UpdateOut {
+    UpdateOut {
+        current_version: current.to_string(),
+        latest_version: latest.to_string(),
+        up_to_date: true,
+        release_url: Some(format!(
+            "https://github.com/themankindproject/bbr/releases/tag/{latest}"
+        )),
+        install_hint: None,
+        installed: true,
+        install_path: Some(installed_to.display().to_string()),
+    }
 }
 
 fn render_update(out: &UpdateOut) -> String {
@@ -527,7 +614,7 @@ async fn download_and_install(
     _latest: &str,
     json: bool,
     quiet: bool,
-) -> Result<()> {
+) -> Result<PathBuf> {
     let candidates = asset_candidates();
     if candidates.is_empty() {
         return Err(BitbucketError::Other(format!(
@@ -730,11 +817,11 @@ async fn download_and_install(
 
     if !extracted {
         return Err(BitbucketError::Other(format!(
-            "Archive does not contain a '{bin_name}' binary"
+            "Archive does not contain a '{bin_name}' binary (a regular, non-empty file)"
         )));
     }
 
-    Ok(())
+    Ok(dest_path)
 }
 
 /// Extract `bin_name` from a gzipped tar archive into `dest_path`.
@@ -759,6 +846,12 @@ fn extract_from_tar_gz(
             .into_owned();
 
         if path.file_name().and_then(|n| n.to_str()) == Some(bin_name) {
+            // A directory, symlink or empty file named `bbr` must never replace
+            // the installed binary: only a real, non-empty regular file counts.
+            let header = entry.header();
+            if !header.entry_type().is_file() || header.size().unwrap_or(0) == 0 {
+                continue;
+            }
             let mut tmp = tempfile::NamedTempFile::new_in(dest_dir).map_err(|e| {
                 BitbucketError::Other(format!(
                     "Failed to create temp file in {}: {e}",
@@ -817,16 +910,21 @@ fn extract_from_zip(
             continue;
         }
 
+        let mut buf = Vec::new();
+        entry
+            .read_to_end(&mut buf)
+            .map_err(|e| BitbucketError::Other(format!("Failed to read zip entry: {e}")))?;
+        // Same rule as the tar path: only a non-empty regular file is a binary.
+        if buf.is_empty() {
+            continue;
+        }
+
         let mut tmp = tempfile::NamedTempFile::new_in(dest_dir).map_err(|e| {
             BitbucketError::Other(format!(
                 "Failed to create temp file in {}: {e}",
                 dest_dir.display()
             ))
         })?;
-        let mut buf = Vec::new();
-        entry
-            .read_to_end(&mut buf)
-            .map_err(|e| BitbucketError::Other(format!("Failed to read zip entry: {e}")))?;
         tmp.write_all(&buf)
             .map_err(|e| BitbucketError::Other(format!("Failed to write temp file: {e}")))?;
 
@@ -903,7 +1001,7 @@ fn install_binary(tmp: tempfile::NamedTempFile, dest_path: &Path) -> Result<()> 
                 e.error
             )));
         }
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(not(windows))]
@@ -1009,9 +1107,10 @@ mod tests {
             package_manager_owner(Path::new("/usr/bin/bbr")),
             Some("your system package manager")
         );
+        // Intel-mac Homebrew links /usr/local/bin/bbr into the Cellar.
         assert_eq!(
-            package_manager_owner(Path::new("/usr/local/bin/bbr")),
-            Some("your system package manager")
+            package_manager_owner(Path::new("/usr/local/Cellar/bbr/0.4.1/bin/bbr")),
+            Some("Homebrew")
         );
     }
 
@@ -1030,6 +1129,29 @@ mod tests {
             package_manager_owner(Path::new("/home/me/.local/share/bbr/bin/bbr")),
             None
         );
+    }
+
+    #[test]
+    fn usr_local_bin_is_self_managed_unless_it_links_into_homebrew() {
+        // install.sh falls back to /usr/local/bin, and install_dir() reuses it,
+        // so a plain install there must stay updatable.
+        assert_eq!(package_manager_owner(Path::new("/usr/local/bin/bbr")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_into_a_homebrew_cellar_is_package_managed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cellar_bin = dir.path().join("Cellar/bbr/0.4.1/bin");
+        fs::create_dir_all(&cellar_bin).unwrap();
+        fs::write(cellar_bin.join("bbr"), b"#!/bin/sh\n").unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(cellar_bin.join("bbr"), bin.join("bbr")).unwrap();
+        // The launched path alone looks self-managed...
+        assert_eq!(package_manager_owner(&bin.join("bbr")), None);
+        // ...but resolving the link reveals the Cellar.
+        assert_eq!(installed_package_owner(&bin.join("bbr")), Some("Homebrew"));
     }
 
     #[test]
@@ -1125,6 +1247,8 @@ mod tests {
             up_to_date: true,
             release_url: None,
             install_hint: None,
+            installed: false,
+            install_path: None,
         };
         let rendered = render_update(&out);
         assert!(rendered.contains("up to date"));
@@ -1139,6 +1263,8 @@ mod tests {
             up_to_date: false,
             release_url: Some("https://github.com/test/releases/tag/v2.0.0".into()),
             install_hint: Some("Run `bbr update`".into()),
+            installed: false,
+            install_path: None,
         };
         let rendered = render_update(&out);
         assert!(rendered.contains("2.0.0"));
@@ -1216,6 +1342,46 @@ abc123def456abc123def456abc123def456abc123def456abc123def456abcd  bbr-x86_64-unk
             "abc123def456abc123def456abc123def456abc123def456abc123def456abcd  old-bbr-x86_64-unknown-linux-gnu.tar.gz\n";
         let result = parse_checksum_for_asset(checksums, "bbr-x86_64-unknown-linux-gnu.tar.gz");
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn parse_version_rejects_tags_with_control_or_stray_characters() {
+        for bad in [
+            "v9.9.9-\x1b[2J",
+            "v9.9.9-\x1b]52;c;AAAA\x07",
+            "v9.9.9\n",
+            "9.9.9-",
+            "9.9.9-a b",
+            "v9.9.9-rc\u{202e}1",
+            "v+1",
+            "v1..2",
+            "v.1",
+            "v1.2.",
+            "v-1",
+            "v1.+2",
+            " v1.2.3",
+        ] {
+            assert_eq!(parse_version(bad), None, "{bad:?}");
+            assert!(!is_newer(bad, "0.1.0"), "{bad:?} must never be an upgrade");
+        }
+        for good in [
+            "v1.2.3",
+            "1.2",
+            "7",
+            "v1.2.3-rc.1",
+            "1.2.3+build.5",
+            "1.0.0-beta+exp.sha",
+        ] {
+            assert!(parse_version(good).is_some(), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn printable_neutralizes_escape_sequences() {
+        let shown = printable("v9.9.9-\x1b[2J\x07");
+        assert!(!shown.chars().any(char::is_control), "{shown:?}");
+        assert!(shown.starts_with("v9.9.9-"));
+        assert_eq!(printable(&"x".repeat(500)).len(), 64);
     }
 
     #[test]
@@ -1299,5 +1465,82 @@ abc123def456abc123def456abc123def456abc123def456abc123def456abcd  bbr-x86_64-unk
         } else {
             assert_eq!(binary_file_name(), "bbr");
         }
+    }
+
+    #[test]
+    fn install_receipt_reports_the_installed_binary() {
+        let out = install_receipt("0.4.1", "v0.5.0", Path::new("/home/me/.local/bin/bbr"));
+        let json = serde_json::to_value(&out).unwrap();
+        assert_eq!(json["current_version"], "0.4.1");
+        assert_eq!(json["latest_version"], "v0.5.0");
+        assert_eq!(json["up_to_date"], true);
+        assert_eq!(json["installed"], true);
+        assert_eq!(json["install_path"], "/home/me/.local/bin/bbr");
+        assert_eq!(
+            json["release_url"],
+            "https://github.com/themankindproject/bbr/releases/tag/v0.5.0"
+        );
+        // Check-only output never claims an install.
+        let check = UpdateOut {
+            current_version: "0.4.1".into(),
+            latest_version: "v0.5.0".into(),
+            up_to_date: false,
+            release_url: None,
+            install_hint: None,
+            installed: false,
+            install_path: None,
+        };
+        let json = serde_json::to_value(&check).unwrap();
+        assert_eq!(json["installed"], false);
+        assert!(json.get("install_path").is_none());
+    }
+
+    /// Build a gzipped tar from `(name, entry type, contents)` rows.
+    fn tar_gz(entries: &[(&str, tar::EntryType, &[u8])]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, kind, data) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(*kind);
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            if matches!(kind, tar::EntryType::Symlink) {
+                header.set_link_name("/bin/sh").unwrap();
+            }
+            header.set_cksum();
+            builder.append_data(&mut header, name, *data).unwrap();
+        }
+        let raw = builder.into_inner().unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&raw).unwrap();
+        gz.finish().unwrap()
+    }
+
+    #[test]
+    fn tar_extraction_requires_a_regular_non_empty_file() {
+        use tar::EntryType::{Directory, Regular, Symlink};
+        let dest_dir = tempfile::tempdir().unwrap();
+        let dest = dest_dir.path().join("bbr");
+        fs::write(&dest, b"old binary").unwrap();
+
+        // A directory, a symlink and an empty file all named `bbr`: none may
+        // replace the installed binary.
+        let archive = tar_gz(&[
+            ("pkg/bbr", Directory, b""),
+            ("link/bbr", Symlink, b""),
+            ("empty/bbr", Regular, b""),
+        ]);
+        let found = extract_from_tar_gz(&archive, dest_dir.path(), &dest, "bbr").unwrap();
+        assert!(!found, "non-regular or empty entries are not a binary");
+        assert_eq!(fs::read(&dest).unwrap(), b"old binary");
+
+        // A real file later in the archive is still found and installed.
+        let archive = tar_gz(&[
+            ("pkg/bbr", Directory, b""),
+            ("empty/bbr", Regular, b""),
+            ("bbr-x86_64/bbr", Regular, b"new binary"),
+        ]);
+        let found = extract_from_tar_gz(&archive, dest_dir.path(), &dest, "bbr").unwrap();
+        assert!(found);
+        assert_eq!(fs::read(&dest).unwrap(), b"new binary");
     }
 }

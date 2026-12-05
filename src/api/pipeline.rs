@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::BitbucketClient;
-use crate::error::Result;
+use crate::error::{BitbucketError, Result};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Pipeline {
@@ -157,10 +157,6 @@ impl PipelineStep {
     }
 }
 
-pub struct StepLog {
-    pub text: String,
-}
-
 /// Shared step summary used by both `status` and `ci` commands.
 #[derive(Debug, Clone, Serialize)]
 pub struct StepSummary {
@@ -261,6 +257,58 @@ pub fn uuid_path_braced(s: &str) -> String {
     crate::api::url_encode(&ensure_uuid_braces(&normalized))
 }
 
+/// Filter a pipelines listing to one branch.
+///
+/// The endpoint ignores BBQL (`q=target.ref_name="x"` returns the newest
+/// pipelines of *any* branch); the filter is the plain, documented
+/// `target.ref_name` query parameter.
+fn push_branch_filter(path: &mut String, branch: Option<&str>) {
+    if let Some(b) = branch {
+        path.push_str(&format!("&target.ref_name={}", super::url_encode(b)));
+    }
+}
+
+/// The `target` for a new pipeline that re-runs `original` (a pipeline
+/// resource): same ref, same commit, same pipeline definition.
+fn rerun_target(original: &serde_json::Value) -> Result<serde_json::Value> {
+    let t = &original["target"];
+    let text = |v: &serde_json::Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_string);
+    let ref_name = text(&t["ref_name"]);
+    let commit = text(&t["commit"]["hash"]);
+    let mut target = serde_json::Map::new();
+    if let Some(ref_name) = ref_name {
+        target.insert("type".into(), "pipeline_ref_target".into());
+        target.insert(
+            "ref_type".into(),
+            text(&t["ref_type"])
+                .unwrap_or_else(|| "branch".into())
+                .into(),
+        );
+        target.insert("ref_name".into(), ref_name.into());
+    } else if commit.is_some() {
+        target.insert("type".into(), "pipeline_commit_target".into());
+    } else {
+        return Err(BitbucketError::Other(format!(
+            "pipeline #{} has no ref or commit to re-run from",
+            original["build_number"].as_u64().unwrap_or_default()
+        )));
+    }
+    if let Some(hash) = commit {
+        target.insert(
+            "commit".into(),
+            serde_json::json!({ "type": "commit", "hash": hash }),
+        );
+    }
+    if let Some(selector_type) = text(&t["selector"]["type"]) {
+        let mut selector = serde_json::json!({ "type": selector_type });
+        if let Some(pattern) = text(&t["selector"]["pattern"]) {
+            selector["pattern"] = pattern.into();
+        }
+        target.insert("selector".into(), selector);
+    }
+    Ok(serde_json::Value::Object(target))
+}
+
 fn steps_path(workspace: &str, slug: &str, uuid: &str) -> String {
     let uuid = uuid_path(uuid);
     format!(
@@ -283,16 +331,11 @@ impl BitbucketClient {
         let mut path = format!(
             "/repositories/{workspace}/{slug}/pipelines/?\
              fields=values.uuid,values.build_number,values.state,values.result,\
-             values.duration_in_seconds,values.target.ref_name,values.target.commit.hash,\
-             next,size,page,pagelen&\
+             values.created_on,values.duration_in_seconds,values.target.ref_name,\
+             values.target.commit.hash,next,size,page,pagelen&\
              pagelen={pagelen}&sort=-created_on"
         );
-        if let Some(b) = branch {
-            path.push_str(&format!(
-                "&q=target.ref_name%3D%22{}%22",
-                super::url_encode(b)
-            ));
-        }
+        push_branch_filter(&mut path, branch);
         self.fetch_paginated(&path, limit as usize).await
     }
 
@@ -305,15 +348,11 @@ impl BitbucketClient {
         let mut path = format!(
             "/repositories/{workspace}/{slug}/pipelines/?\
              fields=values.uuid,values.build_number,values.state,values.result,\
-             values.duration_in_seconds,values.target.ref_name,values.target.commit.hash&\
+             values.created_on,values.duration_in_seconds,values.target.ref_name,\
+             values.target.commit.hash&\
              pagelen=1&sort=-created_on"
         );
-        if let Some(b) = branch {
-            path.push_str(&format!(
-                "&q=target.ref_name%3D%22{}%22",
-                super::url_encode(b)
-            ));
-        }
+        push_branch_filter(&mut path, branch);
         let page: super::Paginated<Pipeline> = self.send(reqwest::Method::GET, &path, None).await?;
         Ok(page.values.into_iter().next())
     }
@@ -322,29 +361,33 @@ impl BitbucketClient {
         let uuid = uuid_path(uuid);
         let path = format!(
             "/repositories/{workspace}/{slug}/pipelines/{uuid}?\
-             fields=uuid,build_number,state,result,duration_in_seconds,\
+             fields=uuid,build_number,state,result,created_on,duration_in_seconds,\
              target.ref_name,target.commit.hash,links.html.href"
         );
         self.send(reqwest::Method::GET, &path, None).await
     }
 
-    /// Look up a single pipeline by build number using a server-side query.
+    /// Look up a single pipeline by build number.
     ///
-    /// Cheaper than listing up to 1000 pipelines and scanning client-side.
+    /// `GET /pipelines/{pipeline_uuid}` accepts a build number in place of the
+    /// UUID. (The list endpoint ignores a `build_number` query, so filtering
+    /// there silently returns build #1.) The returned build number is checked,
+    /// so a server that ignores the path value cannot hand back another run.
     pub async fn get_pipeline_by_build_number(
         &self,
         workspace: &str,
         slug: &str,
         build_number: u64,
-    ) -> Result<Option<Pipeline>> {
-        let path = format!(
-            "/repositories/{workspace}/{slug}/pipelines/?\
-             fields=values.uuid,values.build_number,values.state,values.result,\
-             values.duration_in_seconds,values.target.ref_name,values.target.commit.hash&\
-             pagelen=1&q=build_number%3D{build_number}"
-        );
-        let page: super::Paginated<Pipeline> = self.send(reqwest::Method::GET, &path, None).await?;
-        Ok(page.values.into_iter().next())
+    ) -> Result<Pipeline> {
+        let pipeline = self
+            .get_pipeline(workspace, slug, &build_number.to_string())
+            .await?;
+        if pipeline.build_number != build_number {
+            return Err(BitbucketError::NotFound(format!(
+                "no pipeline with build number {build_number}"
+            )));
+        }
+        Ok(pipeline)
     }
 
     /// Fetch one step page with continuation metadata intact.
@@ -369,50 +412,58 @@ impl BitbucketClient {
             .await
     }
 
-    pub async fn step_log(
+    // Step logs are arbitrary bytes (build tools emit Latin-1, truncated
+    // multi-byte sequences, ...), so every log accessor is byte-exact; callers
+    // decode lossily for display. A UTF-8 validating accessor would make one
+    // bad byte fail `ci logs` or stall `ci tail` at a fixed offset forever.
+
+    fn step_log_path(workspace: &str, slug: &str, uuid: &str, step: &str) -> String {
+        let (uuid, step) = (uuid_path(uuid), uuid_path(step));
+        format!("/repositories/{workspace}/{slug}/pipelines/{uuid}/steps/{step}/log")
+    }
+
+    /// The complete log of a step, byte for byte.
+    pub async fn step_log_bytes(
         &self,
         workspace: &str,
         slug: &str,
         uuid: &str,
         step: &str,
-    ) -> Result<StepLog> {
-        let (uuid, step) = (uuid_path(uuid), uuid_path(step));
-        let path = format!("/repositories/{workspace}/{slug}/pipelines/{uuid}/steps/{step}/log");
-        let text = self.send_raw(reqwest::Method::GET, &path, "*/*").await?;
-        Ok(StepLog { text })
+    ) -> Result<Vec<u8>> {
+        let path = Self::step_log_path(workspace, slug, uuid, step);
+        self.send_raw_bytes(&path, "*/*").await
     }
 
-    /// Fetch a byte-range of a step log. Returns new content appended since
-    /// `start_byte`. Returns an empty string when the server responds with 416
-    /// (no new content).
-    pub async fn step_log_range(
+    /// Fetch a byte-range of a step log starting at `start_byte`, and report
+    /// whether the server honored the range. When `honored` is `false` the
+    /// body is the *entire* log (the server ignored `Range`), so streaming
+    /// callers must discard the already-emitted prefix before printing new
+    /// content. An empty body with `honored` means nothing new (416).
+    pub async fn step_log_range_bytes(
         &self,
         workspace: &str,
         slug: &str,
         uuid: &str,
         step: &str,
         start_byte: u64,
-    ) -> Result<String> {
-        let (uuid, step) = (uuid_path(uuid), uuid_path(step));
-        let path = format!("/repositories/{workspace}/{slug}/pipelines/{uuid}/steps/{step}/log");
-        self.send_raw_range(&path, start_byte).await
+    ) -> Result<(Vec<u8>, bool)> {
+        let path = Self::step_log_path(workspace, slug, uuid, step);
+        self.send_raw_range_bytes(&path, start_byte).await
     }
 
-    /// Like [`Self::step_log_range`] but also reports whether the server
-    /// honored the range request. When `honored` is `false` the body is the
-    /// *entire* log (the server ignored `Range`), so streaming callers must
-    /// discard the already-emitted prefix before printing new content.
-    pub async fn step_log_range_checked(
+    /// Fetch the last `suffix_len` bytes of a step log (`Range: bytes=-N`).
+    /// When `honored` is `false` the body is the whole log and the caller
+    /// must keep only its tail.
+    pub async fn step_log_suffix_bytes(
         &self,
         workspace: &str,
         slug: &str,
         uuid: &str,
         step: &str,
-        start_byte: u64,
-    ) -> Result<(String, bool)> {
-        let (uuid, step) = (uuid_path(uuid), uuid_path(step));
-        let path = format!("/repositories/{workspace}/{slug}/pipelines/{uuid}/steps/{step}/log");
-        self.send_raw_range_checked(&path, start_byte).await
+        suffix_len: u64,
+    ) -> Result<(Vec<u8>, bool)> {
+        let path = Self::step_log_path(workspace, slug, uuid, step);
+        self.send_raw_suffix_bytes(&path, suffix_len).await
     }
 
     /// `POST /repositories/{ws}/{slug}/pipelines/` — trigger a new pipeline with optional variables.
@@ -440,6 +491,13 @@ impl BitbucketClient {
             .await
     }
 
+    /// Re-run a pipeline.
+    ///
+    /// Bitbucket has no `.../rerun` endpoint (it 404s). A re-run is a *new*
+    /// pipeline on the original's target, so the original is fetched and its
+    /// ref / commit / pipeline selector are posted to `POST .../pipelines/`.
+    /// The original's variables are not carried over (secured values cannot
+    /// be read back).
     pub async fn rerun_pipeline(
         &self,
         workspace: &str,
@@ -447,8 +505,16 @@ impl BitbucketClient {
         uuid: &str,
     ) -> Result<Pipeline> {
         let uuid = uuid_path(uuid);
-        let path = format!("/repositories/{workspace}/{slug}/pipelines/{uuid}/rerun");
-        self.send(reqwest::Method::POST, &path, Some("null")).await
+        let path = format!(
+            "/repositories/{workspace}/{slug}/pipelines/{uuid}?\
+             fields=build_number,target.ref_type,target.ref_name,target.commit.hash,\
+             target.selector.type,target.selector.pattern"
+        );
+        let original: serde_json::Value = self.send(reqwest::Method::GET, &path, None).await?;
+        let body = serde_json::json!({ "target": rerun_target(&original)? });
+        let path = format!("/repositories/{workspace}/{slug}/pipelines/");
+        self.send::<Pipeline>(reqwest::Method::POST, &path, Some(&body.to_string()))
+            .await
     }
 
     pub async fn stop_pipeline(&self, workspace: &str, slug: &str, uuid: &str) -> Result<()> {
@@ -474,7 +540,7 @@ impl BitbucketClient {
         self.send(reqwest::Method::GET, &path, None).await
     }
 
-    /// `GET /repositories/{ws}/{slug}/pipelines/{uuid}/steps/{step}/test_cases`
+    /// `GET /repositories/{ws}/{slug}/pipelines/{uuid}/steps/{step}/test_reports/test_cases`
     pub async fn test_cases(
         &self,
         workspace: &str,
@@ -486,7 +552,7 @@ impl BitbucketClient {
         let (uuid, step) = (uuid_path(uuid), uuid_path(step));
         let pagelen = limit.min(100);
         let path = format!(
-            "/repositories/{workspace}/{slug}/pipelines/{uuid}/steps/{step}/test_cases?\
+            "/repositories/{workspace}/{slug}/pipelines/{uuid}/steps/{step}/test_reports/test_cases?\
              pagelen={pagelen}"
         );
         self.fetch_paginated(&path, limit as usize).await
@@ -569,12 +635,13 @@ impl BitbucketClient {
         // The selector `type` is an enum (branches/tags/bookmarks/default/
         // custom); the pipeline name belongs in `pattern` with type `custom`.
         // Putting the name in `type` made every `--pipeline` schedule invalid.
-        let mut selector = serde_json::json!({
-            "type": if pipeline_name.is_some() { "custom" } else { "branches" },
-        });
-        if let Some(pattern) = pipeline_name {
-            selector["pattern"] = serde_json::json!(pattern);
-        }
+        // Without a name the schedule runs the branch's own pipeline
+        // definition; `pattern` is "the name of the matching pipeline
+        // definition", so a bare `{type: branches}` selector named nothing.
+        let selector = match pipeline_name {
+            Some(name) => serde_json::json!({ "type": "custom", "pattern": name }),
+            None => serde_json::json!({ "type": "branches", "pattern": branch }),
+        };
         let target = serde_json::json!({
             "ref_name": branch,
             "ref_type": "branch",
@@ -601,27 +668,19 @@ impl BitbucketClient {
     }
 
     /// `PUT /repositories/{ws}/{slug}/pipelines_config/schedules/{uuid}`
+    ///
+    /// The request body only has `enabled`: a schedule's cron pattern and
+    /// target cannot be changed in place.
     pub async fn update_schedule(
         &self,
         workspace: &str,
         slug: &str,
         uuid: &str,
-        cron: Option<&str>,
-        enabled: Option<bool>,
+        enabled: bool,
     ) -> Result<PipelineSchedule> {
         let uuid = uuid_path(uuid);
         let path = format!("/repositories/{workspace}/{slug}/pipelines_config/schedules/{uuid}");
-        let mut body = serde_json::Map::new();
-        if let Some(c) = cron {
-            body.insert(
-                "cron_pattern".to_string(),
-                serde_json::Value::String(c.to_string()),
-            );
-        }
-        if let Some(e) = enabled {
-            body.insert("enabled".to_string(), serde_json::Value::Bool(e));
-        }
-        let raw = serde_json::to_string(&body)?;
+        let raw = serde_json::to_string(&serde_json::json!({ "enabled": enabled }))?;
         self.send(reqwest::Method::PUT, &path, Some(&raw)).await
     }
 

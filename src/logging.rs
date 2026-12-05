@@ -99,6 +99,16 @@ pub fn enabled(level: Level) -> bool {
     (level as u8) <= MAX_LEVEL.load(Ordering::Relaxed)
 }
 
+/// The text of one log line.
+///
+/// Messages embed remote data (server error text, paths from API responses),
+/// so terminal control sequences are removed: an OSC 52 clipboard write in a
+/// logged error body must not reach the terminal.
+fn format_line(level: Level, message: &str) -> String {
+    let message = crate::output::sanitize_human_output(message);
+    format!("{} bbr: {message}", level.label())
+}
+
 /// Write one already-formatted message. Called by the macros below.
 ///
 /// A failure to write (a closed stderr) is deliberately ignored: logging must
@@ -107,8 +117,9 @@ pub fn emit(level: Level, message: &str) {
     if !enabled(level) {
         return;
     }
+    let line = format_line(level, message);
     let mut err = std::io::stderr().lock();
-    let _ = writeln!(err, "{} bbr: {message}", level.label());
+    let _ = writeln!(err, "{line}");
 }
 
 /// Log at `warn` level. Drop-in for the `tracing::warn!` calls it replaces.
@@ -152,6 +163,19 @@ mod tests {
         assert_eq!(parse_level(" warning "), Some(Level::Warn));
         assert_eq!(parse_level("off"), Some(Level::Off));
         assert_eq!(parse_level("nonsense"), None);
+    }
+
+    #[test]
+    fn log_lines_never_carry_terminal_control_sequences() {
+        let line = format_line(
+            Level::Warn,
+            "server said \x1b]52;c;aGFja2Vk\x07 and \x1b[2J and \x1b[>4;2m done",
+        );
+        assert_eq!(line, "WARN bbr: server said  and  and  done");
+        assert_eq!(
+            format_line(Level::Debug, "plain text"),
+            "DEBUG bbr: plain text"
+        );
     }
 
     #[test]

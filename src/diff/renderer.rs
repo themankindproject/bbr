@@ -121,14 +121,11 @@ pub fn render_name_status(files: &[DiffFile], theme: &Theme) -> String {
     let mut out = String::new();
     for file in files {
         let code = status_code(file.status);
+        // Like `git diff --name-status`: tab-separated, so `cut -f` and
+        // `while IFS=$'\t' read` work on every line. Git prints a similarity
+        // score after the letter (`R100`); Bitbucket does not report one.
         let path = match file.status {
-            FileStatus::Renamed => {
-                if theme.unicode_enabled() {
-                    format!("{} \u{2192} {}", file.old_path, file.new_path)
-                } else {
-                    format!("{} -> {}", file.old_path, file.new_path)
-                }
-            }
+            FileStatus::Renamed => format!("{}\t{}", file.old_path, file.new_path),
             _ => display_path(file).to_string(),
         };
         if theme.colors_enabled() {
@@ -824,6 +821,21 @@ fn append_no_newline_marker(line: &DiffLine, theme: &Theme, out: &mut String) {
     }
 }
 
+/// Side-by-side variant of [`append_no_newline_marker`]: names the side
+/// (`old`, `new`, or `old and new` for a context line) the marker belongs to.
+fn append_no_newline_marker_for_side(line: &DiffLine, side: &str, theme: &Theme, out: &mut String) {
+    if !line.no_newline {
+        return;
+    }
+    let msg = format!("\\ No newline at end of file ({side})");
+    if theme.colors_enabled() {
+        out.push_str(&format!("\x1b[2m{}\x1b[0m\n", msg));
+    } else {
+        out.push_str(&msg);
+        out.push('\n');
+    }
+}
+
 fn push_syntax_spans(tinted: &mut TintedLine, spans: &[(syntect::highlighting::Style, String)]) {
     for (style, text) in spans {
         if text.is_empty() {
@@ -1080,7 +1092,9 @@ fn render_addition_content(
     }
 
     if word_diff {
-        if let Some(p) = pair {
+        if let Some(p) = pair
+            .filter(|p| crate::diff::word_diff::within_word_diff_limit(&p.content, &line.content))
+        {
             let pair_disp = display_content(&p.content, "", max_width);
             let sim = crate::diff::word_diff::similarity(pair_disp.as_ref(), content.as_ref());
             if sim >= crate::diff::word_diff::WORD_DIFF_THRESHOLD {
@@ -1135,7 +1149,9 @@ fn render_deletion_content(
     }
 
     if word_diff {
-        if let Some(p) = pair {
+        if let Some(p) = pair
+            .filter(|p| crate::diff::word_diff::within_word_diff_limit(&line.content, &p.content))
+        {
             let pair_disp = display_content(&p.content, "", max_width);
             let sim = crate::diff::word_diff::similarity(content.as_ref(), pair_disp.as_ref());
             if sim >= crate::diff::word_diff::WORD_DIFF_THRESHOLD {
@@ -1690,9 +1706,14 @@ fn render_side_by_side_row(
             return (String::new(), 0);
         }
         let w = text.width();
-        if options.syntax_highlight {
-            let spans = crate::diff::syntax::highlight_line(path, text);
-            let spans: Vec<_> = spans.iter().map(|(s, t)| (*s, t.clone())).collect();
+        // No spans (highlighting disabled, or the line is too long to
+        // highlight) falls through to the plain rendering below.
+        let spans = if options.syntax_highlight {
+            crate::diff::syntax::highlight_line(path, text)
+        } else {
+            Vec::new()
+        };
+        if !spans.is_empty() {
             (crate::diff::syntax::spans_to_ansi(&spans), w)
         } else if let Some(fg) = fallback_fg {
             (format!("\x1b[{fg}m{text}\x1b[0m"), w)
@@ -1701,7 +1722,68 @@ fn render_side_by_side_row(
         }
     };
 
-    if theme.colors_enabled() {
+    // `--wrap`: a side wider than its column continues on extra rows instead
+    // of being truncated. Rows that fit keep the regular rendering below.
+    let wrap_rows = options.wrap_long_lines
+        && [del, add]
+            .into_iter()
+            .flatten()
+            .any(|l| expand_tabs(&l.content).width() > code_width);
+
+    if wrap_rows {
+        let tint = |l: Option<&DiffLine>, fg: &'static str| {
+            l.filter(|l| l.kind != DiffLineKind::Context).map(|_| fg)
+        };
+        let left = wrapped_side_rows(del, tint(del, "31"), code_width, theme, options, path);
+        let right = wrapped_side_rows(add, tint(add, "32"), code_width, theme, options, path);
+        let marker = wrap_marker(theme);
+        let blank_lineno = " ".repeat(lineno_width);
+        for i in 0..left.len().max(right.len()) {
+            let cell = |rows: &[(String, usize)]| {
+                let (text, width) = rows
+                    .get(i)
+                    .map(|(t, w)| (t.as_str(), *w))
+                    .unwrap_or(("", 0));
+                format!("{text}{}", " ".repeat(code_width.saturating_sub(width)))
+            };
+            let (left_no, right_no) = if i == 0 {
+                (left_lineno.as_str(), right_lineno.as_str())
+            } else {
+                (blank_lineno.as_str(), blank_lineno.as_str())
+            };
+            if theme.colors_enabled() {
+                out.push_str(&format!(
+                    "\x1b[2m{pipe}\x1b[0m\x1b[2m{left_no}\x1b[0m \x1b[2m{pipe}\x1b[0m {} \x1b[2m{pipe}\x1b[0m \x1b[2m{right_no}\x1b[0m \x1b[2m{pipe}\x1b[0m {}\n",
+                    cell(&left),
+                    cell(&right)
+                ));
+            } else {
+                let sign = |rows: &[(String, usize)],
+                            line: Option<&DiffLine>,
+                            change: &'static str| {
+                    if i > 0 {
+                        if rows.len() > i {
+                            marker
+                        } else {
+                            " "
+                        }
+                    } else {
+                        match line.map(|l| l.kind) {
+                            Some(DiffLineKind::Deletion) | Some(DiffLineKind::Addition) => change,
+                            _ => " ",
+                        }
+                    }
+                };
+                out.push_str(&format!(
+                    "{pipe}{left_no} {pipe} {} {} {pipe} {right_no} {pipe} {} {}\n",
+                    sign(&left, del, "-"),
+                    cell(&left),
+                    sign(&right, add, "+"),
+                    cell(&right)
+                ));
+            }
+        }
+    } else if theme.colors_enabled() {
         let sep = format!(" \x1b[2m{}\x1b[0m ", pipe);
         // #10: left edge thin pipe
         let left_edge = format!("\x1b[2m{}\x1b[0m", pipe);
@@ -1713,7 +1795,9 @@ fn render_side_by_side_row(
                 // Paired change: check threshold then word-level highlighting
                 let left_visible = truncate_code_raw(expand_tabs(&l.content).as_ref(), code_width);
                 let right_visible = truncate_code_raw(expand_tabs(&r.content).as_ref(), code_width);
-                let sim = if options.word_diff {
+                let sim = if options.word_diff
+                    && crate::diff::word_diff::within_word_diff_limit(&l.content, &r.content)
+                {
                     crate::diff::word_diff::similarity(&left_visible, &right_visible)
                 } else {
                     0.0
@@ -1775,7 +1859,9 @@ fn render_side_by_side_row(
             {
                 let left_visible = truncate_code_raw(expand_tabs(&l.content).as_ref(), code_width);
                 let right_visible = truncate_code_raw(expand_tabs(&r.content).as_ref(), code_width);
-                let sim = if options.word_diff {
+                let sim = if options.word_diff
+                    && crate::diff::word_diff::within_word_diff_limit(&l.content, &r.content)
+                {
                     crate::diff::word_diff::similarity(&left_visible, &right_visible)
                 } else {
                     0.0
@@ -1888,16 +1974,70 @@ fn render_side_by_side_row(
         out.push_str(&right_content);
         out.push('\n');
     }
+    // Two columns: say which side lacks the final newline.
     match (del, add) {
-        (Some(l), Some(r)) if std::ptr::eq(l, r) => append_no_newline_marker(l, theme, out),
-        (Some(l), Some(r)) => {
-            append_no_newline_marker(l, theme, out);
-            append_no_newline_marker(r, theme, out);
+        (Some(l), Some(r)) if std::ptr::eq(l, r) => {
+            append_no_newline_marker_for_side(l, "old and new", theme, out)
         }
-        (Some(l), None) => append_no_newline_marker(l, theme, out),
-        (None, Some(r)) => append_no_newline_marker(r, theme, out),
+        (Some(l), Some(r)) => {
+            append_no_newline_marker_for_side(l, "old", theme, out);
+            append_no_newline_marker_for_side(r, "new", theme, out);
+        }
+        (Some(l), None) => append_no_newline_marker_for_side(l, "old", theme, out),
+        (None, Some(r)) => append_no_newline_marker_for_side(r, "new", theme, out),
         (None, None) => {}
     }
+}
+
+/// Rows for one side of a wrapped side-by-side row: `(painted text, display
+/// width)` per physical row. Empty for a missing side. Word-level highlights
+/// are not drawn on wrapped rows; syntax colours (or the red/green change
+/// colour) are.
+fn wrapped_side_rows(
+    line: Option<&DiffLine>,
+    change_fg: Option<&str>,
+    code_width: usize,
+    theme: &Theme,
+    options: &DiffRenderOptions,
+    path: &str,
+) -> Vec<(String, usize)> {
+    let Some(line) = line else {
+        return Vec::new();
+    };
+    let colors = theme.colors_enabled();
+    let expanded = expand_tabs(&line.content);
+    if expanded.is_empty() {
+        let marker = if theme.unicode_enabled() {
+            "\u{23ce}"
+        } else {
+            "<CR>"
+        };
+        return vec![(dim(marker, theme).into_owned(), marker.width())];
+    }
+    if colors && options.syntax_highlight {
+        let spans = crate::diff::syntax::highlight_line(path, expanded.as_ref());
+        if !spans.is_empty() {
+            let borrowed: Vec<(syntect::highlighting::Style, &str)> =
+                spans.iter().map(|(s, t)| (*s, t.as_str())).collect();
+            return crate::diff::syntax::wrap_spans(&borrowed, code_width)
+                .iter()
+                .map(|row| {
+                    let width = row.iter().map(|(_, t)| t.width()).sum();
+                    (crate::diff::syntax::spans_to_ansi(row), width)
+                })
+                .collect();
+        }
+    }
+    wrap_plain_rows(expanded.as_ref(), code_width)
+        .into_iter()
+        .map(|row| {
+            let width = row.width();
+            match change_fg {
+                Some(fg) if colors => (format!("\x1b[{fg}m{row}\x1b[0m"), width),
+                _ => (row, width),
+            }
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -2925,5 +3065,263 @@ diff --git a/a.rs b/a.rs
             // Plain layout: 2*3 line numbers + 9 separators + 2*(sign+space)
             assert!(2 * 3 + 9 + 4 + 2 * code <= width);
         }
+    }
+
+    // ---- --name-status ----
+
+    #[test]
+    fn name_status_rename_is_tab_separated_like_git() {
+        let raw = "\
+diff --git a/old name.rs b/new name.rs
+similarity index 100%
+rename from old name.rs
+rename to new name.rs
+diff --git a/added.rs b/added.rs
+new file mode 100644
+index 0000000..e69de29
+diff --git a/gone.rs b/gone.rs
+deleted file mode 100644
+index e69de29..0000000
+diff --git a/mod.rs b/mod.rs
+--- a/mod.rs
++++ b/mod.rs
+@@ -1 +1 @@
+-a
++b
+";
+        let files = parse(raw);
+        let expected = "R\told name.rs\tnew name.rs\nA\tadded.rs\nD\tgone.rs\nM\tmod.rs\n";
+        // Same plain text with or without unicode/colour theme differences.
+        assert_eq!(render_name_status(&files, &test_theme()), expected);
+        assert_eq!(
+            render_name_only(&files),
+            "new name.rs\nadded.rs\ngone.rs\nmod.rs\n"
+        );
+    }
+
+    #[test]
+    fn name_status_rename_colours_only_the_status_letter() {
+        let files =
+            parse("diff --git a/a b/b\nsimilarity index 100%\nrename from a\nrename to b\n");
+        let out = render_name_status(&files, &test_theme_colored());
+        assert_eq!(out, "\x1b[33mR\x1b[0m\ta\tb\n");
+    }
+
+    // ---- added / deleted headers ----
+
+    #[test]
+    fn added_and_deleted_headers_name_the_existing_side() {
+        let raw = "\
+diff --git a/fresh.md b/fresh.md
+new file mode 100644
+index 0000000..abc1234
+--- /dev/null
++++ b/fresh.md
+@@ -0,0 +1 @@
++hello
+diff --git a/stale.md b/stale.md
+deleted file mode 100644
+index abc1234..0000000
+--- a/stale.md
++++ /dev/null
+@@ -1 +0,0 @@
+-bye
+";
+        let files = parse(raw);
+        assert_eq!(files[0].old_path, "");
+        assert_eq!(files[1].new_path, "");
+        let out = render(&files, &DiffRenderOptions::default(), &test_theme());
+        assert!(
+            out.contains("fresh.md") && out.contains("new file"),
+            "{out}"
+        );
+        assert!(out.contains("stale.md") && out.contains("deleted"), "{out}");
+    }
+
+    // ---- side-by-side ----
+
+    fn sbs_options(wrap: bool) -> DiffRenderOptions {
+        DiffRenderOptions {
+            mode: RenderMode::SideBySide,
+            wrap_long_lines: wrap,
+            word_diff: false,
+            ..Default::default()
+        }
+    }
+
+    fn two_sided_diff(left: &str, right: &str) -> Vec<DiffFile> {
+        parse(&format!(
+            "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-{left}\n+{right}\n"
+        ))
+    }
+
+    #[test]
+    fn side_by_side_truncates_without_wrap() {
+        let files = two_sided_diff(&"Q".repeat(300), &"Z".repeat(300));
+        let out = render(&files, &sbs_options(false), &test_theme());
+        assert!(
+            out.contains('\u{2026}'),
+            "truncation ellipsis expected:\n{out}"
+        );
+        let q: usize = out.matches('Q').count();
+        assert!(q < 300, "no wrap: content is clipped");
+    }
+
+    #[test]
+    fn side_by_side_wrap_keeps_all_content_within_the_terminal_width_plain() {
+        let files = two_sided_diff(&"Q".repeat(300), &"Z".repeat(150));
+        let out = render(&files, &sbs_options(true), &test_theme());
+        let term_w = term_width_for_render();
+        assert_eq!(
+            out.matches('Q').count(),
+            300,
+            "left content wrapped, not clipped:\n{out}"
+        );
+        assert_eq!(
+            out.matches('Z').count(),
+            150,
+            "right content wrapped, not clipped:\n{out}"
+        );
+        assert!(!out.contains('\u{2026}'), "wrap must not truncate:\n{out}");
+        let rows: Vec<&str> = out
+            .lines()
+            .filter(|l| l.contains('Q') || l.contains('Z'))
+            .collect();
+        assert!(rows.len() >= 3, "300 chars need several rows:\n{out}");
+        for row in out.lines() {
+            assert!(
+                row.width() <= term_w,
+                "row wider than terminal ({} > {term_w}): {row:?}",
+                row.width()
+            );
+        }
+        // Line numbers appear once, on the first row of the pair.
+        assert_eq!(
+            out.lines().filter(|l| l.starts_with("|1 ")).count(),
+            1,
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn side_by_side_wrap_keeps_all_content_within_the_terminal_width_colored() {
+        let files = two_sided_diff(&"Q".repeat(300), "short");
+        let out = render(&files, &sbs_options(true), &test_theme_colored());
+        let term_w = term_width_for_render();
+        let plain = strip_ansi(&out);
+        assert_eq!(plain.matches('Q').count(), 300, "{plain}");
+        assert!(plain.contains("short"));
+        for row in plain.lines() {
+            assert!(
+                row.width() <= term_w,
+                "row wider than terminal ({} > {term_w}): {row:?}",
+                row.width()
+            );
+        }
+    }
+
+    #[test]
+    fn side_by_side_wrap_leaves_short_rows_untouched() {
+        let raw = "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,2 @@\n-old short\n+new short\n ctx\n";
+        let files = parse(raw);
+        let wrapped = render(&files, &sbs_options(true), &test_theme());
+        let plain = render(&files, &sbs_options(false), &test_theme());
+        assert_eq!(wrapped, plain);
+    }
+
+    #[test]
+    fn side_by_side_no_newline_marker_names_its_side() {
+        let raw = "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n";
+        let out = render(&parse(raw), &sbs_options(false), &test_theme());
+        assert!(
+            out.contains("\\ No newline at end of file (old)"),
+            "old side marker missing:\n{out}"
+        );
+        assert!(
+            !out.contains("(new)"),
+            "only the old side lacks a newline:\n{out}"
+        );
+
+        let raw = "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-old\n+new\n\\ No newline at end of file\n";
+        let out = render(&parse(raw), &sbs_options(false), &test_theme());
+        assert!(out.contains("\\ No newline at end of file (new)"), "{out}");
+        assert!(!out.contains("(old)"), "{out}");
+
+        // A context line lacking the newline lacks it on both sides.
+        let raw = "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,2 @@\n-a\n+b\n tail\n\\ No newline at end of file\n";
+        let out = render(&parse(raw), &sbs_options(false), &test_theme());
+        assert!(out.contains("(old and new)"), "{out}");
+    }
+
+    // ---- per-line cost caps ----
+
+    /// A deletion/addition pair of ~1 MB lines, like a minified bundle.
+    fn megabyte_line_diff() -> Vec<DiffFile> {
+        let base = "word ".repeat(200_000);
+        parse(&format!(
+            "diff --git a/bundle.js b/bundle.js\n--- a/bundle.js\n+++ b/bundle.js\n@@ -1,3 +1,3 @@\n var keep = 1;\n-{base}A\n+{base}B\n var tail = 2;\n"
+        ))
+    }
+
+    #[test]
+    fn megabyte_lines_render_quickly_in_every_mode() {
+        let files = megabyte_line_diff();
+        assert_eq!(files[0].additions, 1);
+        let start = std::time::Instant::now();
+        for theme in [test_theme(), test_theme_colored()] {
+            for mode in [RenderMode::Unified, RenderMode::SideBySide] {
+                for wrap in [false, true] {
+                    let options = DiffRenderOptions {
+                        mode,
+                        wrap_long_lines: wrap,
+                        word_diff: true,
+                        syntax_highlight: true,
+                        ..Default::default()
+                    };
+                    let out = render(&files, &options, &theme);
+                    let plain = strip_ansi(&out);
+                    assert!(plain.contains("var keep"), "context still rendered");
+                    assert!(plain.contains("1 file"), "summary rendered");
+                }
+            }
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "rendering 1 MB lines took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn overlong_lines_get_no_word_highlight() {
+        // Two lines 100% similar word-wise would normally get intra-line
+        // highlights; past the cap they are plain full-line changes.
+        let long = "word ".repeat(1_000);
+        let raw = format!(
+            "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-{long}A\n+{long}B\n"
+        );
+        let out = render(
+            &parse(&raw),
+            &DiffRenderOptions::default(),
+            &test_theme_colored(),
+        );
+        assert!(
+            !out.contains("\x1b[30;101m") && !out.contains("\x1b[30;102m"),
+            "word highlight on long line"
+        );
+
+        let short = "word ".repeat(10);
+        let raw = format!(
+            "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-{short}A\n+{short}B\n"
+        );
+        let out = render(
+            &parse(&raw),
+            &DiffRenderOptions::default(),
+            &test_theme_colored(),
+        );
+        assert!(
+            out.contains("\x1b[30;101m") && out.contains("\x1b[30;102m"),
+            "short lines keep word highlight"
+        );
     }
 }

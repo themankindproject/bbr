@@ -73,6 +73,8 @@ pub struct StackLandFailure {
 pub struct StackAbortOut {
     pub declined: Vec<u64>,
     pub branches_deleted: Vec<String>,
+    /// Local branches kept because HEAD does not contain their commits.
+    pub branches_kept: Vec<String>,
 }
 
 pub fn init(g: &GlobalArgs, name: &str, base: Option<&str>) -> Result<()> {
@@ -473,7 +475,9 @@ pub async fn land(g: &GlobalArgs, strategy: Option<&str>, yes: bool) -> Result<(
                 let response = client.merge_pr(&repo.workspace, &repo.slug, id, Some(&merge_req)).await?;
                 if response.id != id || !response.state.eq_ignore_ascii_case("MERGED") {
                     return Err(BitbucketError::Other(format!(
-                        "PR #{id} merge was not confirmed as MERGED; inspect Bitbucket before retrying"
+                        "PR #{id} merge was not confirmed as MERGED (state {}; a merge queue may still hold it); \
+                         rerun `bbr pr stack land` once it has merged",
+                        response.state
                     )));
                 }
                 expected
@@ -623,10 +627,11 @@ pub async fn abort(g: &GlobalArgs, yes: bool) -> Result<()> {
         ));
     }
     let stack = config.active_stack()?.clone();
+    // A detached HEAD has no branch to protect.
     let current_branch = if stack.prs.is_empty() {
         None
     } else {
-        Some(crate::git::current_branch()?)
+        crate::git::current_branch().ok()
     };
     let mut ids = std::collections::HashSet::new();
     let mut branches = std::collections::HashSet::new();
@@ -679,6 +684,7 @@ pub async fn abort(g: &GlobalArgs, yes: bool) -> Result<()> {
     let spinner = SpinnerGuard::new(make_spinner(g.json, g.quiet));
     let mut declined = Vec::new();
     let mut branches_deleted = Vec::new();
+    let mut branches_kept = Vec::new();
     let mut failure = None;
 
     for (pr, id) in entries {
@@ -714,8 +720,14 @@ pub async fn abort(g: &GlobalArgs, yes: bool) -> Result<()> {
             }
             ensure_stack_state_unchanged(&config)?;
             spinner.set_message(format!("Safely deleting local branch {}...", pr.branch));
-            if crate::git::delete_local_branch_if_exists(&pr.branch).await? {
-                branches_deleted.push(format!("local/{}", pr.branch));
+            match crate::git::delete_local_branch_if_merged(&pr.branch).await? {
+                crate::git::LocalBranchCleanup::Deleted => {
+                    branches_deleted.push(format!("local/{}", pr.branch));
+                }
+                crate::git::LocalBranchCleanup::KeptUnmerged => {
+                    branches_kept.push(pr.branch.clone());
+                }
+                crate::git::LocalBranchCleanup::Absent => {}
             }
             checkpoint_abort(&mut config, &stack.name, Some(id))?;
             Ok(())
@@ -732,16 +744,23 @@ pub async fn abort(g: &GlobalArgs, yes: bool) -> Result<()> {
     let out = StackAbortOut {
         declined,
         branches_deleted,
+        branches_kept,
     };
     let status = if failure.is_some() {
         "incomplete; inspect the remaining stack before retrying"
     } else {
         "aborted"
     };
-    let human = format!(
+    let mut human = format!(
         "Stack '{}' {status}.\nConfirmed declined: {} pull requests.\nDeleted {} branch references.",
         stack.name, out.declined.len(), out.branches_deleted.len()
     );
+    if !out.branches_kept.is_empty() {
+        human.push_str(&format!(
+            "\nKept local branches with commits not in HEAD: {} (delete with `git branch -D` once you no longer need them).",
+            out.branches_kept.join(", ")
+        ));
+    }
     make_formatter(g).print(&out, &human)?;
     match failure {
         Some(error) => Err(error),

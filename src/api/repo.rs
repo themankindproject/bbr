@@ -104,7 +104,7 @@ impl BitbucketClient {
         self.send(reqwest::Method::GET, &path, None).await
     }
 
-    /// `GET /repositories/{ws}/{slug}/refs/branches`
+    /// `GET /repositories/{ws}/{slug}/refs/branches`, newest commit first.
     pub async fn list_branches(
         &self,
         workspace: &str,
@@ -113,7 +113,7 @@ impl BitbucketClient {
     ) -> Result<Vec<Branch>> {
         let pagelen = limit.min(100);
         let path = format!(
-            "/repositories/{workspace}/{slug}/refs/branches?pagelen={pagelen}&sort=target.date"
+            "/repositories/{workspace}/{slug}/refs/branches?pagelen={pagelen}&sort=-target.date"
         );
         self.fetch_paginated(&path, limit as usize).await
     }
@@ -127,7 +127,10 @@ impl BitbucketClient {
         self.fetch_paginated(&path, limit as usize).await
     }
 
-    /// `GET /repositories/{ws}/{slug}/commits?pagelen=N&include=branch`
+    /// `GET /repositories/{ws}/{slug}/commits?pagelen=N[&include=branch]`
+    ///
+    /// With `branch`, only commits reachable from it are returned. Without it
+    /// the API returns commits from all branches.
     pub async fn list_commits(
         &self,
         workspace: &str,
@@ -149,6 +152,9 @@ impl BitbucketClient {
     }
 
     /// `POST /repositories/{workspace}/{slug}` — create a new repository.
+    ///
+    /// `is_private` is always sent explicitly: the API default for an omitted
+    /// value is a public repository.
     pub async fn create_repo(
         &self,
         workspace: &str,
@@ -156,13 +162,11 @@ impl BitbucketClient {
         is_private: bool,
         description: Option<&str>,
         language: Option<&str>,
-        has_issues: bool,
     ) -> Result<Repository> {
         let path = format!("/repositories/{workspace}/{slug}");
         let mut body = json!({
             "scm": "git",
             "is_private": is_private,
-            "has_issues": has_issues,
         });
         if let Some(d) = description {
             body["description"] = json!(d);
@@ -269,7 +273,7 @@ impl BitbucketClient {
 
     /// `PUT /repositories/{ws}/{slug}/default-reviewers/{user}` — add a default reviewer.
     ///
-    /// `user` may be a Bitbucket username or a braced UUID.
+    /// `user` is a braced account UUID (see [`Self::resolve_user_uuid`]).
     pub async fn add_default_reviewer(
         &self,
         workspace: &str,
@@ -293,27 +297,42 @@ impl BitbucketClient {
         self.send_empty(reqwest::Method::DELETE, &path, None).await
     }
 
-    /// `GET /users/{selected_user}` — resolve a username or UUID to a user account.
+    /// `GET /users/{selected_user}` — look up a user by braced UUID or Atlassian
+    /// account id (Bitbucket no longer accepts usernames here).
     pub async fn get_user(&self, selected_user: &str) -> Result<super::pr::User> {
         let encoded = super::url_encode(selected_user.trim());
         self.send(reqwest::Method::GET, &format!("/users/{encoded}"), None)
             .await
     }
 
-    /// Resolve a username or UUID string to a braced Bitbucket account UUID.
+    /// Resolve an account identifier to a braced Bitbucket account UUID.
+    ///
+    /// Accepts a UUID (8-4-4-4-12 hex, with or without braces; no request is
+    /// made) or an Atlassian account id such as `557058:f58131cb-...`, which
+    /// is looked up via `GET /users/{account_id}`. Bitbucket no longer resolves
+    /// plain usernames, so those are rejected before any request is sent.
     pub async fn resolve_user_uuid(&self, user: &str) -> Result<String> {
         let trimmed = user.trim();
         if trimmed.is_empty() {
-            return Err(crate::error::BitbucketError::Other(
+            return Err(crate::error::BitbucketError::Usage(
                 "user identifier must not be empty".into(),
             ));
         }
-        // Already a UUID (with or without braces).
-        let inner = trimmed.trim_matches(|c| c == '{' || c == '}');
-        if inner.len() >= 32 && inner.contains('-') {
+        if is_uuid(trimmed) {
             return Ok(super::pipeline::ensure_uuid_braces(trimmed));
         }
-        let resolved = self.get_user(trimmed).await?;
+        if !looks_like_account_id(trimmed) {
+            return Err(crate::error::BitbucketError::Usage(format!(
+                "'{trimmed}' is not an account UUID or Atlassian account id. {USER_ID_HELP}"
+            )));
+        }
+        // Account ids are passed as-is; only UUIDs are wrapped in braces.
+        let resolved = self.get_user(trimmed).await.map_err(|e| match e {
+            crate::error::BitbucketError::NotFound(msg) => crate::error::BitbucketError::NotFound(
+                format!("{msg}\n  no Bitbucket account matches '{trimmed}'. {USER_ID_HELP}"),
+            ),
+            other => other,
+        })?;
         resolved.uuid.ok_or_else(|| {
             crate::error::BitbucketError::Other(format!(
                 "user '{trimmed}' has no UUID in the Bitbucket response"
@@ -343,6 +362,39 @@ impl BitbucketClient {
     }
 }
 
+/// Whether `s` is a UUID: 8-4-4-4-12 hex digits, optionally wrapped in braces.
+pub(crate) fn is_uuid(s: &str) -> bool {
+    let inner = match (s.strip_prefix('{'), s.ends_with('}')) {
+        (Some(rest), true) => &rest[..rest.len() - 1],
+        (None, false) => s,
+        _ => return false,
+    };
+    let groups: Vec<&str> = inner.split('-').collect();
+    groups.len() == 5
+        && groups
+            .iter()
+            .zip([8usize, 4, 4, 4, 12])
+            .all(|(g, len)| g.len() == len && g.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Whether `s` plausibly is an Atlassian account id: the `<prefix>:<id>` form
+/// (anything with an inner colon), or a long opaque id such as
+/// `5b10ac8d82e05b22cc7d4ef5` (20+ alphanumerics starting with a digit).
+/// Plain usernames never match; the API still has the final say.
+fn looks_like_account_id(s: &str) -> bool {
+    if s.contains(':') {
+        return !s.starts_with(':') && !s.ends_with(':');
+    }
+    s.len() >= 20
+        && s.starts_with(|c: char| c.is_ascii_digit())
+        && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Guidance shared by every "this is not a usable user identifier" error.
+const USER_ID_HELP: &str = "Bitbucket no longer resolves usernames; pass the account UUID \
+     ({xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}) or the Atlassian account id \
+     (e.g. 557058:f58131cb-b67d-43c7-b30d-6b58d40bd077)";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BranchRestriction {
     #[serde(default)]
@@ -355,6 +407,11 @@ pub struct BranchRestriction {
     pub branch_match_kind: String,
     #[serde(default)]
     pub pattern: Option<String>,
+    /// Branching-model branch type (`production`, `development`, `feature`, …).
+    /// Only meaningful when `branch_match_kind` is `branching_model`, where
+    /// `pattern` is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -381,12 +438,29 @@ pub struct PermissionEntry {
     pub display_name: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A permission group (`name`, `slug` and `full_slug` per the Bitbucket spec).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GroupInfo {
+    #[serde(default)]
+    pub name: Option<String>,
     #[serde(default)]
     pub slug: String,
     #[serde(default)]
-    pub display_name: Option<String>,
+    pub full_slug: Option<String>,
+}
+
+impl GroupInfo {
+    /// Human-readable label: the group name, falling back to its slug.
+    pub fn label(&self) -> Option<&str> {
+        [
+            self.name.as_deref(),
+            Some(self.slug.as_str()),
+            self.full_slug.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|s| !s.trim().is_empty())
+    }
 }
 
 #[cfg(test)]
@@ -434,6 +508,85 @@ mod tests {
             branch.target.as_ref().map(|t| &t.hash),
             Some(&"abc123".into())
         );
+    }
+
+    #[test]
+    fn uuids_are_detected_precisely() {
+        for good in [
+            "{11111111-2222-3333-4444-555555555555}",
+            "11111111-2222-3333-4444-555555555555",
+            "{AAAAAAAA-bbbb-CCCC-dddd-EEEEEEEEEEEE}",
+        ] {
+            assert!(is_uuid(good), "{good}");
+        }
+        for bad in [
+            "557058:f58131cb-b67d-43c7-b30d-6b58d40bd077",
+            "{11111111-2222-3333-4444-555555555555",
+            "11111111-2222-3333-4444-555555555555}",
+            "{11111111-2222-3333-4444-55555555555}",
+            "{11111111-2222-3333-4444-55555555555g}",
+            "this-is-a-long-name-with-dashes-in-it-x",
+            "alice",
+            "",
+        ] {
+            assert!(!is_uuid(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn account_ids_are_told_apart_from_usernames() {
+        for id in [
+            "557058:f58131cb-b67d-43c7-b30d-6b58d40bd077",
+            "5b10ac8d82e05b22cc7d4ef5",
+            "712020:abc",
+        ] {
+            assert!(looks_like_account_id(id), "{id}");
+        }
+        for name in [
+            "alice",
+            "bravo1goingdark",
+            "john.smith",
+            "a-long-user-name-with-dashes-in-it-0123456789",
+            "alexandriaworthington",
+            ":",
+            "a:",
+            ":b",
+            "",
+        ] {
+            assert!(!looks_like_account_id(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn group_label_prefers_name_then_slug() {
+        let group = |name: Option<&str>, slug: &str, full: Option<&str>| GroupInfo {
+            name: name.map(Into::into),
+            slug: slug.into(),
+            full_slug: full.map(Into::into),
+        };
+        assert_eq!(
+            group(Some("Developers"), "developers", None).label(),
+            Some("Developers")
+        );
+        assert_eq!(group(None, "developers", None).label(), Some("developers"));
+        assert_eq!(
+            group(Some(" "), "", Some("ws:devs")).label(),
+            Some("ws:devs")
+        );
+        assert_eq!(group(None, "", None).label(), None);
+    }
+
+    #[test]
+    fn group_permission_deserializes_spec_fields() {
+        let entry: PermissionEntry = serde_json::from_value(serde_json::json!({
+            "type": "repository_group_permission",
+            "permission": "write",
+            "group": {"name": "Developers", "slug": "developers", "full_slug": "ws:developers"}
+        }))
+        .unwrap();
+        let group = entry.group.unwrap();
+        assert_eq!(group.label(), Some("Developers"));
+        assert_eq!(group.full_slug.as_deref(), Some("ws:developers"));
     }
 
     #[test]

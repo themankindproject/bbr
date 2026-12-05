@@ -36,6 +36,18 @@ struct RefTarget {
     target: Option<SourceCommit>,
 }
 
+/// `/repositories/{ws}/{slug}/src/{ref}/{path}` with each segment encoded.
+fn file_endpoint(workspace: &str, slug: &str, git_ref: &str, path: &str) -> String {
+    let path_clean = path.trim_start_matches('/');
+    let ref_encoded = super::url_encode(git_ref);
+    let path_encoded = path_clean
+        .split('/')
+        .map(super::url_encode)
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("/repositories/{workspace}/{slug}/src/{ref_encoded}/{path_encoded}")
+}
+
 impl BitbucketClient {
     /// Turn a branch or tag name into the revision used in `src/{revision}/…`.
     ///
@@ -82,7 +94,8 @@ impl BitbucketClient {
         )))
     }
 
-    /// Get raw file content as text.
+    /// Get raw file content as text. Fails on content that is not UTF-8; use
+    /// [`Self::get_file_bytes`] for files that may be binary.
     pub async fn get_file_raw(
         &self,
         workspace: &str,
@@ -90,15 +103,20 @@ impl BitbucketClient {
         git_ref: &str,
         path: &str,
     ) -> Result<String> {
-        let path_clean = path.trim_start_matches('/');
-        let ref_encoded = super::url_encode(git_ref);
-        let path_encoded = path_clean
-            .split('/')
-            .map(super::url_encode)
-            .collect::<Vec<_>>()
-            .join("/");
-        let endpoint = format!("/repositories/{workspace}/{slug}/src/{ref_encoded}/{path_encoded}");
+        let endpoint = file_endpoint(workspace, slug, git_ref, path);
         self.send_raw(reqwest::Method::GET, &endpoint, "*/*").await
+    }
+
+    /// Get raw file content as exact bytes (binary files included).
+    pub async fn get_file_bytes(
+        &self,
+        workspace: &str,
+        slug: &str,
+        git_ref: &str,
+        path: &str,
+    ) -> Result<Vec<u8>> {
+        let endpoint = file_endpoint(workspace, slug, git_ref, path);
+        self.send_raw_bytes(&endpoint, "*/*").await
     }
 
     /// List directory contents at a path and ref.

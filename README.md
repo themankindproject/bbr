@@ -75,20 +75,24 @@ reference for the authoritative list.
 | Scope | Enables |
 |-------|---------|
 | `read:user:bitbucket` | `auth test`, `auth status`, `pr dashboard` |
-| `read:repository:bitbucket` | repo info, branches, commits, `src`, code search |
+| `read:repository:bitbucket` | repo info, branches, commits, `src`, code search (with `read:workspace:bitbucket`) |
 | `write:repository:bitbucket` | commit statuses |
 | `read:pullrequest:bitbucket` | listing/viewing PRs, comments, tasks, diffs |
 | `write:pullrequest:bitbucket` | create, update, approve, decline, merge PRs |
 | `read:pipeline:bitbucket` | pipelines, steps, logs, test reports |
 | `write:pipeline:bitbucket` | trigger, rerun, stop pipelines |
-| `read:issue:bitbucket` / `write:issue:bitbucket` | `bbr issue` (optional) |
+| `read:issue:bitbucket` / `write:issue:bitbucket` | nothing: the issue tracker was removed, so these are no longer needed |
 | `read:webhook:bitbucket` / `write:webhook:bitbucket` | `bbr webhook` (optional) |
 | `read:ssh-key:bitbucket` / `write:ssh-key:bitbucket` / `delete:ssh-key:bitbucket` | `bbr deploy-keys` (optional) |
-| `read:workspace:bitbucket` | `bbr workspace list` (optional) |
+| `read:workspace:bitbucket` | `bbr workspace list`, `bbr search` (optional) |
 | `delete:repository:bitbucket` | `bbr repo delete` (optional, destructive) |
 
 `write:` scopes do not imply their `read:` counterparts, so request both where
 you need them. Environment variables take precedence over the credentials file.
+
+Bitbucket Cloud removed its issue tracker (UI and API) on 2026-08-20, so
+`bbr issue` exits with an explanation (track issues in Jira instead). Code search (`bbr search`) needs an API token, not an app
+password.
 
 ## Quick Start
 
@@ -100,7 +104,7 @@ bbr status                    # full PR + CI for current branch
 bbr pr create --title "Fix" --body "..."
 bbr pr diff --file 3 --wrap   # inspect specific files, wrap long lines
 bbr ci watch --logs           # live-tail, failing log on failure
-bbr batch merge-approved      # merge all fully-approved PRs (plan/apply)
+bbr batch merge-approved      # merge approved PRs (plan/apply)
 bbr doctor                    # self-check: git, creds, API, quota, version
 ```
 
@@ -117,7 +121,7 @@ Stable public contract — scripts can branch on `$?`.
 | 2 | auth failure |
 | 3 | not found |
 | 4 | rate limited |
-| 5 | pipeline failed (`bbr ci watch`) or deployment failed (`bbr deploy view --wait` / `bbr deploy trigger --wait`) |
+| 5 | pipeline failed (`bbr ci watch`) or deployment failed (`bbr deploy view --wait`) |
 | 64 | usage error (invalid flags/arguments) |
 
 ## Environment Variables
@@ -129,10 +133,10 @@ Stable public contract — scripts can branch on `$?`.
 | `BITBUCKET_API_BASE` | API base URL | `https://api.bitbucket.org/2.0` |
 | `BB_WORKSPACE` | Default workspace override | — |
 | `BB_SLUG` | Default repo slug override | — |
-| `BBR_QUIET` | Suppress spinners and non-essential output | — |
+| `BBR_QUIET` | Suppress spinners, log lines and the update notice (same as `--quiet`) | — |
 | `BBR_TIMEOUT` | HTTP request timeout in seconds (1–3600) | 30 |
 | `BBR_NO_INTERACTIVE` | Never prompt, even on a TTY | — |
-| `NO_COLOR` | Disable color output | — |
+| `NO_COLOR` | Disable color output (`--color always` overrides it) | — |
 
 ## Develop
 

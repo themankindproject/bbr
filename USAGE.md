@@ -47,7 +47,7 @@ bbr open pr                      # open current PR in browser
 # Power features
 bbr status --export slack        # Slack-ready standup snippet
 bbr pr dashboard                 # workspace-wide PR dashboard
-bbr batch merge-approved         # merge all fully-approved PRs
+bbr batch merge-approved         # merge all approved PRs (--min-approvals, default 1)
 bbr ci compare last 42           # compare latest vs build #42
 bbr ci trigger --branch main     # trigger pipeline on main
 bbr search "TODO:"               # code search across workspace
@@ -69,9 +69,9 @@ These flags are available on **every** subcommand:
 | `--workspace <WS>` | | Override workspace inferred from git remote (env: `BB_WORKSPACE`) |
 | `--slug <SLUG>` | | Override repo slug inferred from git remote (env: `BB_SLUG`) |
 | `--api-base <URL>` | | Override the Bitbucket API base URL (env: `BITBUCKET_API_BASE`) |
-| `--no-pager` | | Disable output paging (don't pipe through `less`) |
-| `--quiet` | `-q` | Suppress spinners and non-essential output (env: `BBR_QUIET`) |
-| `--color <WHEN>` | | Color output: `auto` (default), `always`, or `never` |
+| `--no-pager` | | Disable output paging (don't pipe through `less`). Paging uses `$PAGER` (default `less -F -R -X`); for any other pager `LESS=FRX` is set unless you set `LESS` yourself, so colors render. `bat` gets `--color=never` when color is off |
+| `--quiet` | `-q` | Suppress spinners, log lines and the update notice (env: `BBR_QUIET`; `0`, `false`, `no`, `off` and an empty value mean not quiet) |
+| `--color <WHEN>` | | Color output: `auto` (default), `always`, or `never`. `always` colors piped output and beats `NO_COLOR`; precedence is `--no-color` > `--color` > `CLICOLOR_FORCE` > `NO_COLOR` > `CLICOLOR=0` > TTY detection |
 | `--no-color` | | Disable color (same as `--color never`; wins over `--color`) |
 | `--no-unicode` | | Use ASCII instead of Unicode (for terminals without UTF-8 support) |
 | `--timeout <SECS>` | | HTTP request timeout in seconds, 1–3600 (env: `BBR_TIMEOUT`, default: 30) |
@@ -127,9 +127,11 @@ Pipeline
   [ok] Run Tests           7m 48s
 ```
 
+`--export` cannot be combined with `--watch` or `--short` (usage error, exit `64`); with `--json` the machine-readable shape is printed instead.
+
 #### `--export slack`
 
-Copies a Slack mrkdwn block ready to paste into a standup thread:
+Copies a Slack mrkdwn block ready to paste into a standup thread. Remote text (PR titles, branch names, author and reviewer names, step names) is escaped as Slack requires (`&` `<` `>` become `&amp;` `&lt;` `&gt;`), so a title such as `<!channel>` cannot ping a channel:
 
 ```
 *Status for `feat/my-branch` (`myws/myrepo`)*
@@ -169,7 +171,8 @@ bbr pr list                                  # open PRs (default)
 bbr pr list --state merged                   # merged PRs
 bbr pr list --state all --limit 50           # all states, more results
 bbr pr list --author "John"                  # filter by author display name
-bbr pr list --reviewer "Jane"                # filter by reviewer display name
+bbr pr list --reviewer "Jane"                # by display name/nickname (matched client-side)
+bbr pr list --author "{account-uuid}"        # by account UUID or account id (filtered server-side)
 bbr pr list --source-branch "feat/x"         # filter by source branch
 bbr pr list --sort created_on --order asc    # sort by creation date, ascending
 bbr pr list --json                           # JSON array
@@ -206,7 +209,7 @@ bbr pr create --title "Fix X" \
 bbr pr create --title "Fix X" \
   --close-source-branch                          # auto-close source
 bbr pr create --title "Fix X" \
-  --reviewer "user1" --reviewer "{uuid}"         # usernames or UUIDs (repeatable)
+  --reviewer "{uuid}" --reviewer "557058:..."    # account UUIDs or account ids (repeatable)
 bbr pr create --title "Fix X" --push             # push branch first, then create
 bbr pr create --title "Fix X" --push --force     # overwrite a diverged branch (force-with-lease)
 ```
@@ -244,7 +247,7 @@ bbr pr merge 467 --strategy squash               # merge strategy: merge_commit 
 bbr pr merge 467 --message "closes #123"         # custom merge commit message
 bbr pr merge 467 --yes                           # skip the confirmation prompt
 bbr pr merge-check 467                           # can this PR merge? (conflicts/statuses/approvals)
-bbr pr add-reviewer 467 alice                    # username or UUID
+bbr pr add-reviewer 467 "{uuid}"                 # account UUID or Atlassian account id
 bbr pr remove-reviewer 467 alice
 ```
 
@@ -255,6 +258,13 @@ Check out a PR's source branch locally:
 ```bash
 bbr pr checkout 467
 ```
+
+The branch is fetched and checked out under its own name, tracking
+`origin/<branch>`. If the local branch already exists it is fast-forwarded to
+the PR's tip; a branch with local commits that diverge is left as is (error).
+A PR from a fork is checked out as `pr-<id>` so a fork branch that shares a
+name with one of yours (say `main`) never moves your branch. `--json` returns
+`{"id", "branch" (local), "source_branch"}`.
 
 #### `bbr pr diff`
 
@@ -271,12 +281,38 @@ bbr pr diff 467 --side-by-side           # side-by-side view
 bbr pr diff 467 --no-word-diff           # disable intra-line word highlighting
 bbr pr diff 467 --no-syntax              # disable syntect syntax highlighting
 bbr pr diff 467 --name-only              # paths only
-bbr pr diff 467 --name-status            # status letter + path
+bbr pr diff 467 --name-status            # status letter + path (tab-separated)
+bbr pr diff 467 --file 3                 # one file, by its number in the file index
+bbr pr diff 467 --file 1-4 --raw | git apply   # verbatim subset of the patch
 bbr pr diff 467 -- src/main.rs           # filter to pathspec(s) after `--`
 bbr pr diff 467 -- "src/*.rs"            # glob pathspecs supported
+bbr pr diff 467 -- . ':!*.lock'          # everything except lock files
 bbr pr diff 467 --json                   # structured JSON with file/hunk/line data
 bbr pr diff 467 --no-color               # plain text, no ANSI
 ```
+
+Selecting files:
+
+- `--file` takes 1-based file-index numbers (`3`, `1-5`), pathspec globs, or a mix.
+  Values are split on commas (`--file 1,4,docs/*`), so a glob cannot contain a
+  comma; put such names after `--` instead. Pathspec magic (`:!`) is not accepted
+  in `--file`.
+- Pathspecs after `--`: `.` (or an empty string) matches everything; `*` and `?`
+  also cross `/`; `**/` matches zero or more directories (`src/**/x.rs` matches
+  `src/x.rs`). `:!PAT`, `:^PAT` and `:(exclude)PAT` exclude files; with only
+  exclusions everything else is kept. Any other `:` magic (`:(top)`, `:/`, …) is a
+  usage error (exit 64).
+- `--raw` is byte-exact: `--file` and `--` filters cut whole files out of the
+  server's text (CRLF content, `index`/mode lines and empty-file entries
+  included), so the output can be piped to `git apply`.
+- `--name-status` prints `A`, `D`, `M`, or `R<TAB>old<TAB>new` (renames; git adds a
+  similarity score such as `R100`, which Bitbucket does not report). Pure copies are
+  listed as `A`.
+- `--side-by-side --wrap` continues over-wide lines on extra rows in each column;
+  those rows carry syntax colours but no word-level highlight. Without `--wrap`
+  they are truncated with `…`.
+- Very long lines stay fast: word-level highlighting is skipped when either line of
+  a pair is over 2 KB, and syntax highlighting for lines over 4 KB.
 
 Output (pretty mode):
 
@@ -306,7 +342,7 @@ bbr pr diffstat 467 --json                     # machine-readable API payload
 Download the unified patch for a PR. Uses `bat` for syntax highlighting when available.
 
 ```bash
-bbr pr patch 467                               # print to stdout
+bbr pr patch 467                               # print to stdout (exact bytes when piped, e.g. | git am)
 bbr pr patch 467 --output fix.patch            # write to file
 bbr pr patch                                   # current branch's open PR
 ```
@@ -391,7 +427,8 @@ bbr pr stack land
 bbr pr stack land --strategy squash   # custom merge strategy
 bbr pr stack land --yes               # skip confirmation
 
-# Decline all PRs and delete local + remote branches
+# Decline all PRs, delete the remote branches, and delete local branches
+# already merged into HEAD (unmerged local branches are kept and listed)
 bbr pr stack abort
 bbr pr stack abort --yes              # skip confirmation
 ```
@@ -475,7 +512,8 @@ Safe bulk operations with a **Plan/Apply** pattern — always shows a table of w
 
 #### `bbr batch merge-approved`
 
-Merge all open PRs where every reviewer has approved.
+Merge every open PR that has at least `--min-approvals` approvals (default 1;
+the author's own approval does not count) and no outstanding "changes requested".
 
 ```bash
 bbr batch merge-approved                         # current repo
@@ -489,7 +527,9 @@ bbr batch merge-approved --json                  # machine-readable plan/result
 ```
 
 Source branches are never closed unless `--close-source-branch` is passed.
-Draft PRs are never planned. Just before each merge the PR is fetched again and
+Draft PRs and PRs with changes requested are never planned. A PR whose merge is
+accepted but not yet complete (a merge queue answers `202 Accepted`) is reported
+as accepted, not merged. Just before each merge the PR is fetched again and
 skipped (reported under `failed`) if it is no longer open, became a draft, lost
 approvals below `--min-approvals`, had changes requested, or changed branches
 since the plan was shown. All `batch` commands print their result receipt and
@@ -581,17 +621,21 @@ bbr ci watch                         # current branch
 bbr ci watch --branch main
 bbr ci watch --logs                  # stream step logs in real-time while watching
 bbr ci watch --interval 10           # poll interval in seconds (default 5)
-bbr ci watch --wait-timeout 1800     # give up after 30 minutes (default: no limit)
+bbr ci watch --wait-timeout 1800     # give up after 30 minutes (default and 0: no limit)
 bbr ci watch --notify                # ring the terminal bell when the pipeline finishes
 bbr ci watch --notify desktop        # OS desktop notification on finish
-bbr ci watch --notify 'command=notify-send bbr %m'   # run a custom command (%m = message)
+bbr ci watch --notify 'command=notify-send bbr "%m"'   # run a custom command (%m = message)
 bbr ci watch --logs --line-numbers   # prefix streamed lines with line numbers
 bbr ci watch --logs --from-offset 12345   # resume streaming from a byte offset
 ```
 
-When `--logs` is active, step output is streamed with box-drawn headers as it arrives. Error and warning lines are highlighted (red/yellow) when colors are enabled; piped output is unchanged. If parallel steps stream at once, each line is tagged with its step name (`│ [build] …`) so interleaved output stays readable. The spinner shows the pipeline state, current step, and elapsed time. On failure without `--logs`, the first error line is located and shown with surrounding context (10 lines before, 30 after, plus a short tail); if nothing classifies as an error, the last 120 lines are shown instead. `--from-offset` resumes a dropped watch from a byte offset (the offset is the number of log bytes already streamed).
+When `--logs` is active, step output is streamed with box-drawn headers as it arrives. Error and warning lines are highlighted (red/yellow) when colors are enabled; piped output is unchanged. If parallel steps stream at once, each line is tagged with its step name (`│ [build] …`) so interleaved output stays readable. The spinner shows the pipeline state, current step, and elapsed time. On failure without `--logs`, the failing step's log is searched for the first error line, which is shown with surrounding context (10 lines before, 30 after, plus a short tail); if nothing classifies as an error, the last 120 lines are shown instead. Only the last 64 KiB of that log is fetched (`Range: bytes=-65536`), so for a long log the excerpt says "first error (in the last 64 KiB of the log)" instead of giving a line number; a log shorter than that is read whole and reports the real line number. The failing step is the first `FAILED`/`ERROR` step, else the first `STOPPED` one. `--from-offset` resumes a dropped watch from a byte offset (the offset is the number of log bytes already streamed).
 
-`--notify` takes an optional BACKEND: bare `--notify` (default) rings the terminal bell, `--notify desktop` posts an OS desktop notification, and `--notify command=<cmd>` runs a shell command with `%m` replaced by the notification message. Bell output goes to stderr (piping stays clean); the desktop and command backends are skipped under `--json`.
+`--notify` takes an optional BACKEND: bare `--notify` (the default, equivalent to `--notify bell`) rings the terminal bell, `--notify desktop` posts an OS desktop notification, and `--notify command=<cmd>` runs a shell command (`sh -c`) in which `%m` stands for the notification message. Bell output goes to stderr (piping stays clean); the desktop and command backends are skipped under `--json`. When the wait runs out the message says the pipeline *timed out* rather than that it reached a state.
+
+The message is never pasted into the shell text, because it contains remote names (branches, steps) that could otherwise inject commands. It is exported as `$BBR_NOTIFY_MESSAGE`, and each `%m` is rewritten into a reference to that variable that fits where it sits: unquoted `%m`, `"%m"` and `'%m'` all hand the command the message as one intact word. Write `\%m` for a literal `%m`. Inside `$(...)` or backticks use `"$BBR_NOTIFY_MESSAGE"` yourself. `command=` is not supported on Windows (it needs a POSIX `sh`); use `bell` or `desktop` there.
+
+Because the value is optional, `--notify` followed by a word takes that word as the backend: `bbr ci tail --notify build` is an error (`invalid --notify value 'build'`). Write `--notify=<backend>`, or put `--notify` after the positional (`bbr ci tail build --notify`).
 
 Streamed log lines, step transitions, and poll warnings go to **stderr** (also
 when stderr is piped or `--quiet` hides the spinner); the final summary or
@@ -600,7 +644,7 @@ and retried rather than silently showing no output. Finished steps whose logs
 have been fully read are not re-requested on later polls. Steps whose log file
 does not exist yet — a pending step, or one that has not flushed its first
 bytes (Bitbucket answers `404` for these) — are polled quietly instead of
-warning on every tick; pending steps are not requested at all.
+warning on every tick; pending steps are not requested at all. A failed status poll is retried on the next tick, but a `404` (the pipeline is gone) or an auth failure ends the watch at once, and so do 10 failed polls in a row, so a watch without `--wait-timeout` cannot spin forever on a dead endpoint. Step logs are handled as raw bytes: bytes that are not valid UTF-8 are shown as `�` instead of stopping the stream, and a finished step's last line is printed even if it has no trailing newline. Lines are tagged with the step name (`│ [build] …`) only while two or more steps are actually running.
 
 | Outcome | Exit | `outcome` (JSON) |
 |---------|------|------------------|
@@ -623,16 +667,17 @@ bbr ci tail <step-uuid>              # by step UUID
 bbr ci tail --pipeline <uuid>        # specific pipeline
 bbr ci tail --branch main            # specific branch
 bbr ci tail --interval 2             # poll every 2s (default 3)
-bbr ci tail --follow                 # keep polling after terminal state (flush)
+bbr ci tail --follow                 # after the step ends, poll up to 3 more times for late log output
 bbr ci tail --notify                 # ring the terminal bell when the step finishes
 bbr ci tail --notify desktop         # OS desktop notification on finish
-bbr ci tail --notify 'command=notify-send bbr %m'   # run a custom command (%m = message)
+bbr ci tail --notify 'command=notify-send bbr "%m"'   # run a custom command (%m = message)
+bbr ci tail build --notify           # a bare --notify goes after the positional (or write --notify=bell)
 bbr ci tail --all                    # auto-advance to the next step when one finishes
 bbr ci tail --line-numbers           # prefix streamed lines with line numbers
 bbr ci tail --from-offset 12345      # resume streaming from a byte offset
 ```
 
-Output: log text streamed to stdout with a header line (`==> StepName :: #42 :: uuid :: STATE`) and an exit summary showing elapsed time. Error and warning lines are highlighted (red/yellow) when colors are enabled. Terminal control sequences in log text are removed (color codes are kept) and carriage-return progress redraws show their final state; use `--json` (NDJSON events) or `bbr ci logs --json` for the exact log bytes. With `--all`, when the current step finishes and the pipeline is still running, tail automatically switches to the next step (preferring one already running, else the next pending one) and prints a fresh header. `--from-offset` resumes a dropped tail from a byte offset. `--notify` works the same as on `ci watch` (see above).
+Output: log text streamed to stdout with a header line (`==> StepName :: #42 :: uuid :: STATE`) and an exit summary showing elapsed time. Error and warning lines are highlighted (red/yellow) when colors are enabled. Terminal control sequences in log text are removed (color codes are kept) and carriage-return progress redraws show their final state; use `--json` (NDJSON events, one per complete line) for the raw lines, or `bbr ci logs --output FILE` for the exact log bytes. With `--all`, when the current step finishes and the pipeline is still running, tail automatically switches to the next step (preferring one already running, else the next pending one) and prints a fresh header. `--from-offset` resumes a dropped tail from a byte offset. Offsets are raw byte offsets: logs are not required to be UTF-8, and a stray byte is shown as `�` without stalling the stream. Once a step is finished its last line is printed even without a trailing newline. `--follow` polls at most 3 more times after the step ends, stopping at the first poll that brings nothing new. `--notify` works the same as on `ci watch` (see above).
 
 #### `bbr ci trigger`
 
@@ -647,10 +692,15 @@ bbr ci trigger --var SECRET_TOKEN=abc --secured SECRET_TOKEN  # encrypted variab
 bbr ci trigger --branch main --var DEPLOY_ENV=staging --json
 ```
 
+`--secured KEY` must name a `--var KEY=...` given on the same command; a key that matches no variable is a usage error (exit `64`) and nothing is triggered, so a typo cannot leave a secret unprotected. `ci trigger` starts the branch's default pipeline; it cannot select a custom pipeline or a commit (use the Bitbucket UI's *Run pipeline* for those).
+
 #### `bbr ci rerun`
 
 Rerun the latest pipeline for a branch. Confirms first; `--yes` skips the
-prompt (required when stdin is not a terminal).
+prompt (required when stdin is not a terminal). Bitbucket has no "rerun"
+endpoint, so this starts a *new* pipeline (the receipt shows the new build
+number) on the same ref, commit and pipeline selector as the original;
+variables from the original are not carried over.
 
 ```bash
 bbr ci rerun                         # current branch
@@ -713,6 +763,11 @@ bbr ci logs --output ./pipeline.log  # write log to file (not stdout)
 `--step`, `--failed`, and `--latest` are mutually exclusive; passing more than
 one is a usage error (exit `64`) rather than a silent precedence rule.
 
+Logs are arbitrary bytes. `--output` writes them exactly as received; on the
+terminal and in `--json` bytes that are not valid UTF-8 are shown as `�` (so
+the JSON stays valid). With no selector the step is the first `FAILED`/`ERROR`
+step, else the first `STOPPED` one, else the last step.
+
 #### `bbr ci compare`
 
 Compare two pipeline runs side by side. Resolves pipeline references flexibly: UUID, build number, or `last`/`latest` for the most recent run on the current branch.
@@ -747,7 +802,7 @@ Test Results
   Fixed:       test_connection_pool
 ```
 
-The step with the largest absolute duration delta is highlighted with `←`. If no test reports exist for either pipeline the test section is omitted.
+The step with the largest absolute duration delta is highlighted with `←`. Steps are paired by name, and by order of appearance when a name repeats. If no test reports exist for either pipeline (the API answers `404`) the test section is omitted; any other failure fetching reports (rate limit, server error) is an error rather than a silently empty comparison. Failed tests are matched by name, falling back to the test key, and `failed`/`error` statuses are compared case-insensitively.
 
 #### `bbr ci schedules`
 
@@ -755,12 +810,17 @@ Manage cron-based pipeline schedules.
 
 ```bash
 bbr ci schedules list
-bbr ci schedules create --cron "0 2 * * *" --branch main
+bbr ci schedules create --cron "0 0 2 * * ? *" --branch main              # daily at 02:00 UTC
+bbr ci schedules create --cron "0 30 9 ? * MON-FRI *" --branch main --pipeline "Nightly"
 bbr ci schedules view <uuid>
-bbr ci schedules update <uuid> [--cron ...] [--enabled true|false]
+bbr ci schedules update <uuid> --enabled false     # pause (or true to resume)
 bbr ci schedules delete <uuid> [--yes]
 bbr ci schedules executions <uuid>
 ```
+
+`--cron` is a Quartz expression with **seven** fields (second, minute, hour, day-of-month, month, day-of-week, year), for example `0 0 12 * * ? *` for every day at 12:00 UTC; a classic five-field crontab line such as `0 2 * * *` is rejected as a usage error (exit `64`) before any request. Without `--pipeline` the schedule runs the branch's own pipeline definition (selector `branches`, pattern = the branch); `--pipeline NAME` selects the custom pipeline `NAME`.
+
+A schedule can only be enabled or disabled after creation: `update` accepts just `--enabled`, rejects `--cron` (delete the schedule and create a new one instead) and rejects an update that changes nothing, both with exit `64`.
 
 ---
 
@@ -775,6 +835,8 @@ bbr variable delete KEY              # asks for confirmation
 bbr variable delete KEY --yes        # non-interactive
 ```
 
+`variable set` without a value (`--value` / `--stdin`) is a usage error (exit `64`); `variable delete` of a key that does not exist exits `3` (not found).
+
 ---
 
 ### `bbr deploy-keys`
@@ -788,30 +850,45 @@ bbr deploy-keys view <key_id>
 bbr deploy-keys delete <key_id> [--yes]
 ```
 
+`deploy-keys add` without a key (`--key` / `--stdin`) is a usage error (exit `64`).
+
 ---
 
 ### `bbr search`
 
-Search code across all repos in the workspace via the Bitbucket code search API.
-Results follow pagination links up to `--limit`, including limits above 100.
-The JSON `total` (and human headline) preserves the first page's server-reported
-match count, which may exceed the number of returned results. It is not recalculated
-from the limited result list. A later-page failure aborts without partial output.
+Search code across all repos in the workspace with Bitbucket's code search
+(`POST /workspaces/{workspace}/codesearch`; it replaced the removed
+`search/code` endpoint). Only the workspace is needed, so it works outside a
+repository (`--workspace`, `BB_WORKSPACE`, the active context, or the git remote).
+Results follow the API's cursor across pages up to `--limit`, including limits
+above 100. The JSON `total` (and human headline) is the server's approximate match
+count from the first page (never less than the number of results returned). A
+later-page failure aborts without partial output.
+
+The query is a lexical search term (at most 1024 characters, not blank); the old
+`repo:` / `lang:` qualifiers are not part of it. `--repo` scopes the search with a
+repository filter and accepts a slug, or a `*`/`?` pattern such as `svc-*`.
 
 ```bash
 bbr search "TODO:"                     # search for TODOs
 bbr search "fn main" --limit 50        # max results (default 20)
 bbr search "class Repository" --json   # machine-readable
 bbr search "error" --repo my-service   # search within specific repo
+bbr search "retry" --repo 'svc-*'      # repositories matching a pattern
 ```
+
+Code search requires an Atlassian API token with the `read:repository:bitbucket`
+and `read:workspace:bitbucket` scopes (or a workspace, project or repository access
+token), and you must be a workspace member. App passwords and API keys are
+rejected with `403`.
 
 Output:
 ```
 4 result(s) for 'TODO:'
-  src/api/pr.rs
-    src/api/pr.rs:142    // TODO: handle pagination
-  src/commands/pr.rs
-    src/commands/pr.rs:89    // TODO: extract helper
+  src/api/pr.rs  (bbr)
+    src/api/pr.rs:142  // TODO: handle pagination
+  src/commands/pr.rs  (bbr)
+    src/commands/pr.rs:89  // TODO: extract helper
 ```
 
 ---
@@ -830,23 +907,19 @@ bbr src ls src/ --json                       # directory listing
 A ref containing `/` is resolved to its commit through the branch (then tag)
 API first, because the source endpoint takes the revision as a single path
 segment. `src cat` prints the file's exact bytes when stdout is redirected
-(`bbr src cat x > x`); on a terminal, control sequences in the file are removed.
+(`bbr src cat x > x`, binary files included); on a terminal, control sequences in
+the file are removed. `--json` can only carry text, so it fails for a file that is
+not valid UTF-8.
 
 ---
 
-### `bbr issue`
+### `bbr issue` (removed)
 
-> **Deprecated:** Bitbucket's issue tracker is not available on workspaces created after ~2024. Consider using [Jira](https://www.atlassian.com/software/jira) for issue tracking. These commands will work on older workspaces that have the issue tracker enabled.
-
-```bash
-bbr issue list                          # list issues (--status, --kind, --priority, --assignee, --query)
-bbr issue view 1                        # view issue details
-bbr issue view 1 --comments             # view with comments
-bbr issue create --title "Bug" --body "Description" --kind bug --priority major
-bbr issue update 1 --status resolved    # update issue
-bbr issue comment 1 --body "Working on it"
-bbr issue comments 1                    # list comments
-```
+Bitbucket Cloud removed its issue tracker (UI and API) on 2026-08-20. Every
+`bbr issue *` subcommand now exits with code 1 and
+`Bitbucket Cloud removed its issue tracker (UI and API) on 2026-08-20; track issues in Jira instead.`
+without making any request. The command group is hidden from `--help`; use
+[Jira](https://www.atlassian.com/software/jira) for issue tracking.
 
 ---
 
@@ -856,12 +929,17 @@ Repository metadata.
 
 ```bash
 bbr repo info                        # workspace, slug, language, url, etc.
-bbr repo branches [--limit 50]       # remote branches (table)
-bbr repo tags [--limit 50]           # remote tags (table)
+bbr repo branches [--limit 50]       # remote branches, newest commit first (table)
+bbr repo tags [--limit 50]           # remote tags, newest first (table)
 bbr repo commits [--branch main] [--limit 50]  # commits (table)
 ```
 
 All support `--json`.
+
+`repo commits` lists the checked-out git branch by default (when the target is the
+repository in the current checkout and HEAD is on a branch). With a detached HEAD, outside a
+checkout, or for another repository selected with `--workspace`/`--slug`, it lists
+commits from **all** branches; pass `--branch` to choose one.
 
 #### `bbr repo permissions`
 
@@ -876,9 +954,14 @@ bbr repo permissions --json                # machine-readable
 
 ```bash
 bbr repo default-reviewers list
-bbr repo default-reviewers add alice       # username or UUID
-bbr repo default-reviewers remove alice
+bbr repo default-reviewers add '{11111111-2222-3333-4444-555555555555}'   # account UUID
+bbr repo default-reviewers add 557058:f58131cb-b67d-43c7-b30d-6b58d40bd077  # Atlassian account id
+bbr repo default-reviewers remove '{11111111-2222-3333-4444-555555555555}'
 ```
+
+Bitbucket no longer resolves usernames, so `add`/`remove` take an account UUID
+(`{...}`, braces optional) or an Atlassian account id; a plain username is rejected
+before any request.
 
 Output:
 ```
@@ -892,15 +975,20 @@ Group   developers         write
 
 #### `bbr repo create`
 
-Create a new repository in the current workspace:
+Create a new repository in the current workspace. Repositories are **private by
+default**; pass `--public` to create a public one (`--private` is accepted and is
+the default; the two flags cannot be combined). Only the workspace is needed
+(`--workspace`, `BB_WORKSPACE`, the active context, or the git remote).
 
 ```bash
-bbr repo create my-new-repo
-bbr repo create my-new-repo --private
+bbr repo create my-new-repo                    # private
+bbr repo create my-new-repo --public           # public
 bbr repo create my-new-repo --description "A new service" --language rust
-bbr repo create my-new-repo --enable-issues    # enable issue tracker
-bbr repo create my-new-repo --json
+bbr repo create my-new-repo --workspace myws --json
 ```
+
+The old `--enable-issues` flag is hidden and fails with an error: the Bitbucket
+issue tracker no longer exists.
 
 #### `bbr repo delete`
 
@@ -949,6 +1037,10 @@ bbr repo audit                       # audit all repos in the workspace
 bbr repo audit my-repo               # audit a specific repo slug
 bbr repo audit --json                # machine-readable full audit report
 ```
+
+The audit is workspace-scoped: the workspace comes from `--workspace`/`BB_WORKSPACE`, the active context, the saved default workspace, or the git remote, and no repository slug is needed (`--slug`/`BB_SLUG` are ignored; name a single repo with the positional argument). Every repository is audited, however many pages the workspace spans.
+
+If a repository's branch restrictions or default reviewers cannot be fetched, that part is reported as unknown: the matching `--json` fields (`branch_restrictions_count`, `has_approval_requirement`, `has_default_reviewers`, `default_reviewer_count`) are `null`, no "none configured" finding is raised for it, and a `could not fetch ...` error is listed instead. Restrictions that use the branching model (`production` / `development` branch types) count as protecting the main branch.
 
 Severity levels:
 | Level | Icon | Meaning |
@@ -1015,31 +1107,53 @@ Deployment and environment management.
 ```bash
 bbr deploy list                            # list deployments
 bbr deploy view <deployment-uuid>          # show a single deployment
-bbr deploy view <deployment-uuid> --wait   # poll until terminal state (exit 5 on FAILED)
+bbr deploy view <deployment-uuid> --wait   # poll until it ends (exit 5 on FAILED/STOPPED)
 bbr deploy env list                        # list environments
 bbr deploy env create staging --env-type staging   # create environment
 bbr deploy env create prod --env-type production
-bbr deploy trigger <env-uuid> --commit <hash>      # trigger a deployment
-bbr deploy trigger <env-uuid> --commit <hash> --wait   # trigger and wait
-bbr deploy rollback <env-uuid>             # revert to the previous deployment
-bbr deploy rollback <env-uuid> <dep-uuid>  # restore a specific deployment
-bbr deploy rollback <env-uuid> --wait --yes
 ```
 
 Environment types: `test`, `staging`, `production`.
 
-`deploy view` accepts the UUID with or without braces. `--wait` polls every
-`--interval` seconds (default 5) until the deployment reaches a terminal
-state, giving up after `--wait-timeout` seconds (default 600); a deployment
-that ends `FAILED`/`STOPPED` exits `5` (a timeout prints a note and exits 0,
-so a slow deploy is not mistaken for a failure).
+A deployment's state is `IN_PROGRESS`, `UNDEPLOYED`, or `COMPLETED`, and a
+`COMPLETED` deployment carries its outcome in `state.status`
+(`SUCCESSFUL`, `FAILED` or `STOPPED`). `bbr` reports that outcome as the state
+(text and JSON `state` alike), so a failed deployment shows as `FAILED` rather
+than `COMPLETED`. JSON `last_update` is the full timestamp; the table shortens
+it to the date.
 
-`deploy rollback` has no atomic API behind it — it re-deploys the target
-deployment's commit as a *new* change in the environment (Bitbucket's standard
-rollback pattern). With no target it uses the deployment just before the
-current top of the environment's history. It confirms before re-deploying
-(`--yes` skips the prompt) and supports the same `--wait` flags as
-`trigger`.
+`deploy view` accepts the UUID with or without braces. `--wait` polls every
+`--interval` seconds (default 5) until the deployment ends, giving up after
+`--wait-timeout` seconds (default 600; `0` waits without a limit). The receipt
+is printed with the state the wait ended in, and the exit code carries the
+outcome (mirroring `ci watch`):
+
+| Outcome | Exit |
+|---------|------|
+| `SUCCESSFUL` (or `UNDEPLOYED`) | `0` |
+| `FAILED` or `STOPPED` | `5` |
+| `--wait-timeout` reached, still running | `1` |
+
+A failed poll is retried on the next tick; a `404` or an auth failure ends the
+wait at once, as do 10 failed polls in a row.
+
+**Starting a deployment.** Bitbucket's public API cannot start a deployment:
+deployments only run as steps of a pipeline. `bbr deploy trigger` and
+`bbr deploy rollback` therefore do nothing but explain this (exit `1`, before
+any request) and are hidden from `--help`; they are still accepted so existing
+scripts get the explanation instead of a usage error. Run the pipeline that
+contains the deployment step instead:
+
+```bash
+bbr ci trigger --branch release                      # the branch's default pipeline
+bbr ci trigger --branch release --var DEPLOY_ENV=prod   # with pipeline variables (--secured KEY to hide one)
+bbr deploy list                                      # find the deployment it starts
+bbr deploy view <deployment-uuid> --wait
+```
+
+`bbr ci trigger` cannot select a custom pipeline or a commit; start those from
+the Bitbucket UI (*Pipelines* > *Run pipeline*). To roll back, run the
+deployment pipeline on the commit you want live.
 
 #### Environment variables
 
@@ -1049,6 +1163,8 @@ bbr deploy env vars set <env-uuid> KEY value   # set variable
 bbr deploy env vars set <env-uuid> KEY value --secured  # encrypted
 bbr deploy env vars delete <env-uuid> KEY  # delete variable (confirms; --yes to skip)
 ```
+
+Deleting a key that does not exist exits `3` (not found).
 
 ---
 
@@ -1130,7 +1246,13 @@ username:         alice@example.com
 has_token:        true
 ```
 
-The only settable key is `workspace`. Once set, `--workspace` overrides and the git remote inference is skipped.
+Settable keys: `workspace` (a default workspace, stored in `credentials.toml`; an empty value clears it) and `ui.theme` (`dark`, `light` or `auto`; stored in `config.toml`). An unknown key or an invalid theme is a usage error (exit `64`).
+
+The default workspace is used when no `--workspace`/`BB_WORKSPACE` and no active context names one, and it replaces the workspace half of the git remote (the repository slug still comes from git unless `--slug` is given). Workspace-scoped commands (`repo create/delete/audit`, `search`, `pr dashboard`) use it the same way. Setting it does not create a login: `config show` reports `username: (not set)` until `bbr auth setup` stores one.
+
+`bbr config path --json` prints exactly `{ "config_path": ..., "credentials_path": ... }`; `bbr config show --json` adds `workspace`, `username` and `has_token`.
+
+If `config.toml` or `credentials.toml` is a symlink (dotfile managers do this), saves write through it: the link target is replaced and the link is kept.
 
 ---
 
@@ -1151,7 +1273,8 @@ bbr context list --json
 1. `--workspace` / `--slug` CLI flags (highest)
 2. `BB_WORKSPACE` / `BB_SLUG` environment overrides
 3. Active context from `~/.config/bbr/config.toml`
-4. Git remote detection (lowest)
+4. Default workspace saved with `bbr config set workspace` (workspace only)
+5. Git remote detection (lowest)
 
 If both fields are explicit (flags and/or environment), the context file is not
 needed. Otherwise, malformed/unreadable configuration, a missing active-context
@@ -1194,14 +1317,17 @@ workspace/slug or context pointing to the intended Bitbucket Cloud repository.
 
 ### `bbr api`
 
-Raw authenticated passthrough to any Bitbucket REST API endpoint. Always outputs JSON.
+Raw authenticated passthrough to any Bitbucket REST API endpoint. JSON responses are pretty-printed; a non-JSON response to a plain `GET` (a diff, a raw file) is written to stdout byte for byte, so it can be redirected or piped.
 
 ```bash
 bbr api GET /user
 bbr api GET /repositories/myws/myrepo
-bbr api POST /repositories/myws/myrepo/issues --data '{"title":"Bug","kind":"bug"}'
+bbr api POST /repositories/myws/myrepo/refs/tags --data '{"name":"v1.0","target":{"hash":"abc123"}}'
 bbr api GET /repositories/myws/myrepo/pullrequests --paginate   # up to --limit (default 10000)
+bbr api GET /repositories/myws/myrepo/pullrequests/7/diff > pr7.diff   # non-JSON body, verbatim
 ```
+
+The method is case-insensitive (`get` = `GET`) and must be one of `GET`, `POST`, `PUT`, `PATCH`, `DELETE`. An unknown method, or `--paginate` with a non-GET method or with `--data`, is a usage error (exit `64`) reported before any request is made.
 
 `--paginate` follows the API's absolute `next` links sequentially, preserving
 opaque cursors, filters, and server order. It stops at `--limit` or when there is
@@ -1214,7 +1340,7 @@ Next links must stay on the same origin and under the configured API base path.
 Repeated links and traversal beyond 10,000 pages fail explicitly instead of
 returning a silently partial list. Each page retains the normal HTTP retry policy.
 
-Issue/comment lists, schedule execution lists, and workspace lists now honor the
+Schedule execution lists and workspace lists now honor the
 requested item limit across multiple pages. Directory listings, pipeline and
 environment variable lists, and schedule lists (which have no item-limit flag)
 follow next links until the end, subject to the page safety cap. Variable updates
@@ -1242,6 +1368,8 @@ bbr completion fish > ~/.config/fish/completions/bbr.fish
 bbr completion --install
 ```
 
+`--install` writes the script under your home directory and appends one block to your shell rc file (`~/.bashrc`, `~/.zshrc`, `~/.config/fish/config.fish`, the PowerShell profile). The rc file is only ever appended to, never rewritten: if it cannot be read (other than not existing) the install stops and leaves it untouched, and running it again adds nothing. For zsh the block sets `fpath` and then re-runs `compinit`, because `fpath` is only scanned when `compinit` runs.
+
 ---
 
 ### `bbr update`
@@ -1251,10 +1379,19 @@ Self-update `bbr` to the latest GitHub release. Downloads the correct binary for
 ```bash
 bbr update                            # check + auto-install if newer
 bbr update --check                    # check only, no install
-bbr update --json                     # machine-readable version info
+bbr update --json                     # machine-readable version info / install receipt
+bbr update --quiet                    # no "Updated bbr" confirmation
 ```
 
-Background version check: running `bbr status` (or bare `bbr`) automatically checks for updates once per 24 hours and prints a notice if a newer version is available. The check is silently skipped in CI environments.
+With `--json`, a successful install prints a receipt (`installed: true`,
+`install_path`); see [JSON Schema](#json-schema). A copy managed by Homebrew, Scoop,
+Nix or a distro package (`/usr/bin`, `/bin`, `/snap`) is refused with the
+right upgrade command; `/usr/local/bin` counts as self-managed unless it links into a
+Homebrew Cellar. Release tags are validated (`v1.2.3`, optionally with a `-prerelease`
+suffix) before anything is compared or printed, and the downloaded archive must
+contain a regular, non-empty `bbr` file.
+
+Background version check: running bare `bbr` automatically checks for updates once per 24 hours and prints a notice to stderr if a newer version is available. The check is silently skipped in CI environments, under `--json`, under `--quiet`/`BBR_QUIET`, and when stderr is not a terminal.
 
 ---
 
@@ -1264,17 +1401,22 @@ Manage Bitbucket workspaces.
 
 ```bash
 bbr workspace list                           # list accessible workspaces
-bbr workspace list --role admin              # filter by role (member|contributor|admin)
+bbr workspace list --role admin              # only workspaces you administer
 bbr workspace list --limit 50                # max results (default 25)
 bbr workspace list --json                    # machine-readable
 ```
+
+Bitbucket reports only whether you are an administrator of each workspace, so
+`--role admin` (sent as `administrator=true`) is the only role filter; `member` and
+`contributor` are rejected. Each JSON entry carries `administrator`. The workspace
+`name` is shown only when the API provides one (otherwise the JSON `name` repeats the slug).
 
 Output:
 ```
 Workspaces
 ────────────────────
-  myteam          My Team
-  opensource      Open Source Project
+  myteam               [admin]
+  opensource
 ```
 
 ---
@@ -1303,7 +1445,7 @@ token = "..."
 
 Platform paths:
 - **Linux**: `~/.config/bbr/credentials.toml`
-- **macOS**: `~/Library/Application Support/bbr/credentials.toml`
+- **macOS**: `~/.config/bbr/credentials.toml` (bbr uses the XDG location on macOS too, honoring `XDG_CONFIG_HOME`; it does not use `~/Library/Application Support`)
 - **Windows**: `%APPDATA%\bbr\credentials.toml`
 
 ### Required scopes
@@ -1316,16 +1458,15 @@ when you need both. Authoritative reference:
 | Scope | Required for |
 |-------|--------------|
 | `read:user:bitbucket` | `auth test`, `auth status`, `pr dashboard` |
-| `read:repository:bitbucket` | repo info, branches, commits, `src`, code search |
+| `read:repository:bitbucket` | repo info, branches, commits, `src`, code search (with `read:workspace:bitbucket`) |
 | `write:repository:bitbucket` | commit statuses |
 | `read:pullrequest:bitbucket` | reading PRs, comments, tasks, diffs, conflicts |
 | `write:pullrequest:bitbucket` | create/approve/decline/merge PRs, comments, tasks |
 | `read:pipeline:bitbucket` | pipelines, steps, logs, test reports |
 | `write:pipeline:bitbucket` | trigger/rerun/stop pipelines, schedule changes |
-| `read:issue:bitbucket` / `write:issue:bitbucket` | `bbr issue` (optional) |
 | `read:webhook:bitbucket` / `write:webhook:bitbucket` | `bbr webhook` (optional) |
 | `read:ssh-key:bitbucket` / `write:ssh-key:bitbucket` / `delete:ssh-key:bitbucket` | `bbr deploy-keys` (optional) |
-| `read:workspace:bitbucket` | `bbr workspace list` (optional) |
+| `read:workspace:bitbucket` | `bbr workspace list`, `bbr search` (optional) |
 | `delete:repository:bitbucket` | `bbr repo delete` (optional, destructive) |
 
 A `401`/`403` from one command usually means the token is missing that command's
@@ -1338,7 +1479,7 @@ scope; `bbr doctor` and `bbr auth test` report what the API returns.
 Every destructive command (`pr merge`, `pr decline`, `pr comment delete`,
 `repo delete`, `webhook delete`, `deploy-keys delete`, `ci schedules delete`,
 `ci vars delete` / `variable delete`, `deploy env vars delete`, `ci rerun`,
-`ci stop`, `deploy rollback`, `batch *`, `stack land|abort`) runs through one
+`ci stop`, `batch *`, `stack land|abort`) runs through one
 confirmation path with consistent rules:
 
 | Situation | Behaviour |
@@ -1361,7 +1502,7 @@ success, a CI job that forgets the flag fails loudly instead of hanging on a
 prompt or reporting success for work that never happened.
 
 Commands that need remote data to phrase their prompt (`pr merge` names the PR
-title and branches, `deploy rollback` names the target commit) check for
+title and branches, `ci rerun` names the pipeline) check for
 consent **before** their first network request, so a caller that forgot `--yes`
 is told immediately rather than after a slow round-trip ends in a network
 error. `batch *` accepts `--dry-run` without consent, since listing the plan
@@ -1376,9 +1517,9 @@ changes nothing.
 | 0 | success |
 | 1 | generic error |
 | 2 | auth failure |
-| 3 | not found |
+| 3 | not found (also an HTTP `410 Gone`: Bitbucket has removed that API; or a missing context name) |
 | 4 | rate limited |
-| 5 | pipeline failed (`bbr ci watch`) or deployment failed (`bbr deploy view --wait` / `bbr deploy trigger --wait`) |
+| 5 | pipeline failed (`bbr ci watch`) or deployment failed (`bbr deploy view --wait`) |
 | 64 | usage error (invalid flags/arguments, or a destructive command without `--yes` on a non-interactive stdin) |
 
 Exit codes are a stable public contract — scripts can branch on `$?`. Usage
@@ -1404,8 +1545,8 @@ bbr batch merge-approved --dry-run --json  # { dry_run, action_count, actions: [
 bbr ci compare 42 57 --json  # { a, b, step_deltas, test_deltas }
 bbr repo audit --json     # { workspace, total_repos, repos: [...], summary }
 bbr pr stack list --json  # { name, base_branch, stacks, prs: [...] }
-bbr search "TODO" --json  # { query, total, results: [{ file, content_matches }] }
-bbr update --json         # { current_version, latest_version, up_to_date, downloaded? }
+bbr search "TODO" --json  # { query, total, results: [{ file, content_matches, repository?, url? }] }
+bbr update --json         # { current_version, latest_version, up_to_date, release_url, install_hint, installed, install_path? }
 ```
 
 ---
@@ -1479,10 +1620,11 @@ Exit codes are stable — scripts can branch on `$?`.
 | `BITBUCKET_API_BASE` | API base URL | `https://api.bitbucket.org/2.0` |
 | `BB_WORKSPACE` | Default workspace override | — |
 | `BB_SLUG` | Default repo slug override | — |
-| `BBR_QUIET` | Suppress spinners and non-essential output | — |
+| `BBR_QUIET` | Suppress spinners, log lines and the update notice (same as `--quiet`) | — |
 | `BBR_TIMEOUT` | HTTP request timeout in seconds (1–3600) | 30 |
-| `NO_COLOR` | Disable color output (any value) | — |
+| `BBR_NO_INTERACTIVE` | Never prompt, even on a terminal: destructive commands then need `--yes` (exit `64` without it) and bare `auth setup` is refused | — |
+| `NO_COLOR` | Disable color output (any value); `--color always` overrides it | — |
 | `CLICOLOR_FORCE` | Force color on (unless `0`) | — |
 | `CLICOLOR` | Set to `0` to disable color | — |
-| `XDG_CONFIG_HOME` | Config directory (Linux) | `~/.config` |
+| `XDG_CONFIG_HOME` | Config directory (Linux and macOS) | `~/.config` |
 | `RUST_LOG` | Log level: `off`, `error`, `warn`, `info`, `debug`, `trace` (overrides `--verbose`) | — |

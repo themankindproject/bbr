@@ -1,6 +1,6 @@
 //! Filesystem paths and credential/config file parsing.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -20,9 +20,9 @@ pub const CONFIG_FILE: &str = "config.toml";
 
 /// Returns the platform-appropriate config directory for `bbr`.
 ///
-/// - Linux: `$XDG_CONFIG_HOME/bbr` or `$HOME/.config/bbr`
-/// - macOS: `~/Library/Application Support/bbr`
-/// - Windows: `%APPDATA%\bbr`
+/// - Linux and macOS: `$XDG_CONFIG_HOME/bbr` or `$HOME/.config/bbr` (macOS does
+///   not use `~/Library/Application Support`)
+/// - Windows: `$XDG_CONFIG_HOME\bbr` when set to an absolute path, else `%APPDATA%\bbr`
 pub fn config_dir() -> Option<PathBuf> {
     #[cfg(unix)]
     if let Ok(xdg) = xdg::BaseDirectories::with_prefix(APP_NAME) {
@@ -61,6 +61,9 @@ pub struct CredentialsFile {
 /// A single credential profile (only `default` is used in v0.1).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CredentialProfile {
+    /// Empty when the file only holds a default workspace (`bbr config set
+    /// workspace`) and no login has been stored yet.
+    #[serde(default)]
     pub username: String,
     /// Atlassian API token (from id.atlassian.com). Held as a `SecretString`
     /// so the token is zeroized when the profile is dropped instead of
@@ -90,6 +93,7 @@ impl CredentialProfile {
 /// audited boundary where the secret must hit the 0600-mode file.
 #[derive(Serialize)]
 struct SerializableCredentialProfile<'a> {
+    #[serde(skip_serializing_if = "is_blank")]
     username: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     token: Option<&'a str>,
@@ -97,6 +101,10 @@ struct SerializableCredentialProfile<'a> {
     workspace: Option<&'a str>,
     #[serde(flatten)]
     extra: &'a BTreeMap<String, toml::Value>,
+}
+
+fn is_blank(s: &&str) -> bool {
+    s.trim().is_empty()
 }
 
 impl CredentialProfile {
@@ -217,10 +225,20 @@ pub fn save_credentials(creds: &CredentialsFile) -> Result<PathBuf> {
 /// at the temp path cannot redirect the write) and is then renamed over the
 /// target. A crash or SIGKILL mid-write therefore leaves either the old file
 /// or the new file intact — never a truncated credential file.
+///
+/// If `path` is a symlink (dotfile managers link `config.toml` into a
+/// repository), the *link target* is replaced and the link itself is kept:
+/// renaming a temp file over the link would silently swap it for a regular
+/// file and leave the managed copy stale. The temp file is created next to the
+/// real target so the rename stays on one filesystem.
 pub(crate) fn write_private(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write;
 
-    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let target = resolve_symlinks(path)?;
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
     // `NamedTempFile` opens with `O_CREAT|O_EXCL` (via `O_TMPFILE`/mkstemp) and
     // randomizes the name, which is strictly safer than a predictable
     // `credentials.toml.tmp.<pid>`.
@@ -241,8 +259,31 @@ pub(crate) fn write_private(path: &std::path::Path, contents: &str) -> std::io::
 
     // Rename is atomic on POSIX and on Windows when source/dest are on the
     // same volume (guaranteed: same directory).
-    tmp.persist(path).map_err(|e| e.error)?;
+    tmp.persist(&target).map_err(|e| e.error)?;
     Ok(())
+}
+
+/// Follow a chain of symlinks (dangling ones included) to the path a write
+/// should replace. A non-link — or a path that does not exist yet — is
+/// returned unchanged.
+fn resolve_symlinks(path: &Path) -> std::io::Result<PathBuf> {
+    let mut current = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link = fs::read_link(&current)?;
+                current = match current.parent() {
+                    Some(parent) if link.is_relative() => parent.join(link),
+                    _ => link,
+                };
+            }
+            _ => return Ok(current),
+        }
+    }
+    Err(std::io::Error::other(format!(
+        "too many levels of symbolic links: {}",
+        path.display()
+    )))
 }
 
 /// Delete the credentials file, if present. Returns `true` if a file was removed.
@@ -263,8 +304,9 @@ pub fn delete_credentials() -> Result<bool> {
 pub struct ConfigFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_context: Option<String>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub contexts: HashMap<String, ContextEntry>,
+    /// A `BTreeMap` so `config.toml` is written in a stable (sorted) order.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub contexts: BTreeMap<String, ContextEntry>,
     /// UI preferences (theme, …). Optional so pre-existing configs parse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<UiSection>,
@@ -403,6 +445,102 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn private_write_goes_through_a_symlink_and_keeps_it() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempdir().unwrap();
+        let real_dir = dir.path().join("dotfiles");
+        let link_dir = dir.path().join("config");
+        fs::create_dir(&real_dir).unwrap();
+        fs::create_dir(&link_dir).unwrap();
+        let real = real_dir.join("config.toml");
+        fs::write(&real, "old").unwrap();
+        let link = link_dir.join("config.toml");
+        symlink("../dotfiles/config.toml", &link).unwrap();
+
+        write_private(&link, "new contents").unwrap();
+
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the symlink must survive a save"
+        );
+        assert_eq!(fs::read_to_string(&real).unwrap(), "new contents");
+        assert_eq!(
+            fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // No temp file left in either directory.
+        assert_eq!(fs::read_dir(&real_dir).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&link_dir).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_write_creates_the_target_of_a_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let real = dir.path().join("real.toml");
+        let link = dir.path().join("config.toml");
+        symlink(&real, &link).unwrap();
+
+        write_private(&link, "fresh").unwrap();
+
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_to_string(&real).unwrap(), "fresh");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_write_rejects_a_symlink_loop() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        symlink(&b, &a).unwrap();
+        symlink(&a, &b).unwrap();
+        assert!(write_private(&a, "x").is_err());
+    }
+
+    #[test]
+    fn contexts_serialize_in_sorted_order() {
+        let mut cfg = ConfigFile::default();
+        for name in ["zeta", "alpha", "mid"] {
+            cfg.contexts.insert(
+                name.into(),
+                ContextEntry {
+                    workspace: "w".into(),
+                    slug: None,
+                    extra: Default::default(),
+                },
+            );
+        }
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let alpha = text.find("[contexts.alpha]").unwrap();
+        let mid = text.find("[contexts.mid]").unwrap();
+        let zeta = text.find("[contexts.zeta]").unwrap();
+        assert!(alpha < mid && mid < zeta, "{text}");
+    }
+
+    #[test]
+    fn credentials_without_a_username_roundtrip_without_writing_one() {
+        let creds: CredentialsFile = toml::from_str("[default]\nworkspace = \"ws\"\n").unwrap();
+        assert_eq!(creds.default.username, "");
+        assert_eq!(creds.default.workspace.as_deref(), Some("ws"));
+        let text = toml::to_string_pretty(&creds.to_serializable()).unwrap();
+        assert!(!text.contains("username"), "{text}");
+        assert!(text.contains("workspace = \"ws\""), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn save_credentials_uses_private_permissions() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -450,7 +588,7 @@ mod tests {
 
         let mut cfg = ConfigFile {
             active_context: Some("work".into()),
-            contexts: HashMap::new(),
+            contexts: BTreeMap::new(),
             ui: None,
             extra: Default::default(),
         };

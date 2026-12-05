@@ -69,22 +69,72 @@ async fn adds_and_removes_default_reviewer() {
 }
 
 #[tokio::test]
-async fn resolve_user_uuid_looks_up_username() {
+async fn resolve_user_uuid_looks_up_an_atlassian_account_id() {
+    // GET /users/{x} accepts a {UUID} or an Atlassian account id (not a
+    // username); account ids are sent as-is, never wrapped in braces.
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/users/alice"))
+        .and(path("/users/557058%3Af58131cb-b67d-43c7-b30d-6b58d40bd077"))
         .and(header("authorization", AUTH_BASIC))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "display_name": "Alice",
             "uuid": "{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}",
             "nickname": "alice"
         })))
+        .expect(1)
         .mount(&server)
         .await;
 
     let c = client(&server.uri()).await;
-    let uuid = c.resolve_user_uuid("alice").await.unwrap();
+    let uuid = c
+        .resolve_user_uuid("557058:f58131cb-b67d-43c7-b30d-6b58d40bd077")
+        .await
+        .unwrap();
     assert_eq!(uuid, "{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}");
+}
+
+#[tokio::test]
+async fn resolve_user_uuid_explains_an_unknown_account_id() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/users/5b10ac8d82e05b22cc7d4ef5"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "type": "error", "error": {"message": "No such user"}
+        })))
+        .mount(&server)
+        .await;
+    let c = client(&server.uri()).await;
+    let err = c
+        .resolve_user_uuid("5b10ac8d82e05b22cc7d4ef5")
+        .await
+        .unwrap_err();
+    assert_eq!(err.exit_code(), bbr::error::ExitCode::NotFound);
+    let msg = err.to_string();
+    assert!(msg.contains("no longer resolves usernames"), "{msg}");
+}
+
+#[tokio::test]
+async fn resolve_user_uuid_wraps_uuids_without_a_request_and_rejects_usernames() {
+    let server = MockServer::start().await;
+    let c = client(&server.uri()).await;
+    for input in [
+        "{11111111-2222-3333-4444-555555555555}",
+        " 11111111-2222-3333-4444-555555555555 ",
+    ] {
+        assert_eq!(
+            c.resolve_user_uuid(input).await.unwrap(),
+            "{11111111-2222-3333-4444-555555555555}"
+        );
+    }
+    for username in ["alice", "a-long-user-name-with-dashes-in-it-0123456789"] {
+        let err = c.resolve_user_uuid(username).await.unwrap_err();
+        assert!(
+            err.to_string().contains("no longer resolves usernames"),
+            "{username}: {err}"
+        );
+        assert_eq!(err.exit_code(), bbr::error::ExitCode::Usage);
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 //! Pipeline / CI comparison (`bbr ci compare`).
 
-use crate::api::pipeline::{Pipeline, PipelineStep};
+use crate::api::pipeline::{Pipeline, PipelineStep, TestCase};
 use crate::cli::GlobalArgs;
 use crate::commands::{
     client, current_head, human_duration, make_formatter, make_spinner, resolve_repo, SpinnerGuard,
@@ -8,6 +8,7 @@ use crate::commands::{
 use crate::error::{BitbucketError, Result};
 use crate::output::theme::Theme;
 use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
 
 #[derive(Debug, Serialize)]
@@ -66,12 +67,9 @@ async fn resolve_pipeline_ref(
             BitbucketError::Other(format!("No pipeline found on branch {current_branch}"))
         })
     } else if let Ok(build_num) = ref_str.parse::<u64>() {
-        let p = client
+        client
             .get_pipeline_by_build_number(workspace, slug, build_num)
-            .await?;
-        p.ok_or_else(|| {
-            BitbucketError::Other(format!("No pipeline found with build number {build_num}"))
-        })
+            .await
     } else {
         // Treat as UUID
         let uuid = crate::api::pipeline::ensure_uuid_braces(ref_str);
@@ -141,10 +139,30 @@ pub async fn compare(g: &GlobalArgs, a_ref: &str, b_ref: &str) -> Result<()> {
     make_formatter(g).print(&out, &human)
 }
 
+/// Identify each step by its name and, when a name repeats within a pipeline
+/// (matrix-style pipelines, a repeated "deploy"), by which occurrence of that
+/// name it is. Pairing by name alone matched every duplicate to the first.
+fn occurrence_keys(steps: &[PipelineStep]) -> Vec<(&str, usize)> {
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    steps
+        .iter()
+        .map(|s| {
+            let n = seen.entry(s.name.as_str()).or_insert(0);
+            let key = (s.name.as_str(), *n);
+            *n += 1;
+            key
+        })
+        .collect()
+}
+
 fn compute_step_deltas(steps_a: &[PipelineStep], steps_b: &[PipelineStep]) -> Vec<StepDelta> {
+    let keys_a = occurrence_keys(steps_a);
+    let keys_b = occurrence_keys(steps_b);
+    let in_a: HashSet<&(&str, usize)> = keys_a.iter().collect();
     let mut deltas = Vec::new();
-    for sa in steps_a {
-        if let Some(sb) = steps_b.iter().find(|s| s.name == sa.name) {
+    for (sa, key_a) in steps_a.iter().zip(&keys_a) {
+        if let Some(j) = keys_b.iter().position(|k| k == key_a) {
+            let sb = &steps_b[j];
             let duration_a = sa.duration_in_seconds;
             let duration_b = sb.duration_in_seconds;
             let delta = (duration_b as i64) - (duration_a as i64);
@@ -167,8 +185,8 @@ fn compute_step_deltas(steps_a: &[PipelineStep], steps_b: &[PipelineStep]) -> Ve
             });
         }
     }
-    for sb in steps_b {
-        if !steps_a.iter().any(|s| s.name == sb.name) {
+    for (sb, key_b) in steps_b.iter().zip(&keys_b) {
+        if !in_a.contains(key_b) {
             deltas.push(StepDelta {
                 name: sb.name.clone(),
                 duration_a: None,
@@ -180,6 +198,40 @@ fn compute_step_deltas(steps_a: &[PipelineStep], steps_b: &[PipelineStep]) -> Ve
         }
     }
     deltas
+}
+
+/// A fetch that found nothing (the step has no test report) is "no data";
+/// any other failure (rate limit, 5xx, auth) must surface. Swallowing every
+/// error made a throttled request look like "no new failures".
+fn skip_not_found<T>(fetched: Result<T>) -> Result<Option<T>> {
+    match fetched {
+        Ok(value) => Ok(Some(value)),
+        Err(BitbucketError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn is_failed_status(status: &str) -> bool {
+    matches!(
+        status.to_ascii_uppercase().as_str(),
+        "FAILED" | "ERROR" | "FAILURE"
+    )
+}
+
+/// Names of the failed test cases. A case without a `test_name` is identified
+/// by its `test_key` (as `ci tests` does) instead of being dropped.
+fn failed_test_names(cases: &[TestCase]) -> Vec<String> {
+    cases
+        .iter()
+        .filter(|c| is_failed_status(&c.status))
+        .filter_map(|c| {
+            c.test_name
+                .as_deref()
+                .filter(|n| !n.is_empty())
+                .or(c.test_key.as_deref().filter(|k| !k.is_empty()))
+                .map(str::to_string)
+        })
+        .collect()
 }
 
 async fn compute_test_deltas(
@@ -219,7 +271,10 @@ async fn compute_test_deltas(
     let mut skipped_a = 0u64;
     let mut has_tests_a = false;
 
-    for report in reports_a.into_iter().flatten() {
+    for report in reports_a {
+        let Some(report) = skip_not_found(report)? else {
+            continue;
+        };
         total_a += report.total;
         passed_a += report.successful;
         failed_a += report.failed + report.errors;
@@ -233,7 +288,10 @@ async fn compute_test_deltas(
     let mut skipped_b = 0u64;
     let mut has_tests_b = false;
 
-    for report in reports_b.into_iter().flatten() {
+    for report in reports_b {
+        let Some(report) = skip_not_found(report)? else {
+            continue;
+        };
         total_b += report.total;
         passed_b += report.successful;
         failed_b += report.failed + report.errors;
@@ -265,24 +323,16 @@ async fn compute_test_deltas(
     );
 
     let mut failed_cases_a = Vec::new();
-    for cases in cases_a.into_iter().flatten() {
-        for c in cases {
-            if c.status == "FAILED" || c.status == "ERROR" || c.status == "FAILURE" {
-                if let Some(name) = c.test_name {
-                    failed_cases_a.push(name);
-                }
-            }
+    for cases in cases_a {
+        if let Some(cases) = skip_not_found(cases)? {
+            failed_cases_a.extend(failed_test_names(&cases));
         }
     }
 
     let mut failed_cases_b = Vec::new();
-    for cases in cases_b.into_iter().flatten() {
-        for c in cases {
-            if c.status == "FAILED" || c.status == "ERROR" || c.status == "FAILURE" {
-                if let Some(name) = c.test_name {
-                    failed_cases_b.push(name);
-                }
-            }
+    for cases in cases_b {
+        if let Some(cases) = skip_not_found(cases)? {
+            failed_cases_b.extend(failed_test_names(&cases));
         }
     }
 
@@ -469,6 +519,72 @@ mod tests {
         assert_eq!(deltas[1].name, "deploy");
         assert_eq!(deltas[1].state_a, "ABSENT");
         assert_eq!(deltas[1].duration_a, None);
+    }
+
+    #[test]
+    fn duplicate_step_names_pair_by_occurrence() {
+        let steps_a = vec![
+            make_step("deploy", 10, "SUCCESSFUL"),
+            make_step("deploy", 20, "SUCCESSFUL"),
+        ];
+        let steps_b = vec![
+            make_step("deploy", 11, "SUCCESSFUL"),
+            make_step("deploy", 25, "FAILED"),
+            make_step("deploy", 30, "SUCCESSFUL"),
+        ];
+        let deltas = compute_step_deltas(&steps_a, &steps_b);
+        assert_eq!(deltas.len(), 3);
+        // First with first, second with second (not both with the first).
+        assert_eq!(
+            (deltas[0].duration_a, deltas[0].duration_b),
+            (Some(10), Some(11))
+        );
+        assert_eq!(
+            (deltas[1].duration_a, deltas[1].duration_b),
+            (Some(20), Some(25))
+        );
+        assert_eq!(deltas[1].state_b, "FAILED");
+        // The extra third occurrence only exists in B.
+        assert_eq!(deltas[2].state_a, "ABSENT");
+        assert_eq!(deltas[2].duration_b, Some(30));
+    }
+
+    #[test]
+    fn failed_test_names_fall_back_to_the_key_and_ignore_status_case() {
+        let case = |status: &str, name: Option<&str>, key: Option<&str>| TestCase {
+            status: status.into(),
+            test_name: name.map(str::to_string),
+            test_key: key.map(str::to_string),
+            ..Default::default()
+        };
+        let cases = vec![
+            case("FAILED", Some("named"), Some("k1")),
+            case("failed", None, Some("only.key")),
+            case("Error", Some(""), Some("empty.name.key")),
+            case("FAILURE", None, None),
+            case("SUCCESSFUL", Some("fine"), None),
+            case("skipped", Some("skipped"), None),
+        ];
+        assert_eq!(
+            failed_test_names(&cases),
+            vec!["named", "only.key", "empty.name.key"]
+        );
+    }
+
+    #[test]
+    fn only_not_found_counts_as_no_data() {
+        assert_eq!(skip_not_found::<u8>(Ok(1)).unwrap(), Some(1));
+        assert_eq!(
+            skip_not_found::<u8>(Err(BitbucketError::NotFound("no report".into()))).unwrap(),
+            None
+        );
+        for err in [
+            BitbucketError::RateLimit("slow down".into()),
+            BitbucketError::AuthFailed("nope".into()),
+            BitbucketError::Other("boom".into()),
+        ] {
+            assert!(skip_not_found::<u8>(Err(err)).is_err());
+        }
     }
 
     #[test]

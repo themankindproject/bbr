@@ -126,3 +126,50 @@ async fn plain_ref_needs_no_lookup_and_unknown_slash_ref_is_not_found() {
     );
     assert_eq!(out.status.code(), Some(3));
 }
+
+#[tokio::test]
+async fn cat_writes_binary_files_byte_for_byte() {
+    // Not valid UTF-8 (0xFF/0xFE), and includes NUL and an escape sequence.
+    let blob: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x00, 0xFF, 0xFE, 0x1b, b'[', b'2', b'J', 0x80,
+    ];
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repositories/ws/repo/src/main/logo.png"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(blob.clone()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let out = bbr(&server, &["src", "cat", "logo.png", "--git-ref", "main"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.stdout, blob,
+        "redirected output must be the exact bytes"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn cat_json_refuses_binary_content_with_a_clear_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repositories/ws/repo/src/main/logo.png"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0xFFu8, 0xFE, 0x00]))
+        .mount(&server)
+        .await;
+
+    let out = bbr(
+        &server,
+        &["src", "cat", "logo.png", "--git-ref", "main", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("not valid UTF-8"), "{stderr}");
+    assert!(stderr.contains("omit --json"), "{stderr}");
+    assert!(out.stdout.is_empty());
+}

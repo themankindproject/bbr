@@ -3,9 +3,10 @@ use crate::cli::GlobalArgs;
 use crate::commands::{
     client, current_head, make_formatter, make_spinner, resolve_repo, SpinnerGuard,
 };
-use crate::error::Result;
+use crate::error::{BitbucketError, Result};
 use crate::output::table::Table;
 use serde::Serialize;
+use std::io::{IsTerminal, Write};
 
 #[derive(Debug, Serialize)]
 pub struct SrcCatOut {
@@ -36,13 +37,20 @@ pub async fn cat(g: &GlobalArgs, path: &str, git_ref: Option<&str>) -> Result<()
     let revision = client
         .resolve_src_revision(&repo.workspace, &repo.slug, &resolved_ref)
         .await?;
-    let content = client
-        .get_file_raw(&repo.workspace, &repo.slug, &revision, path)
+    let bytes = client
+        .get_file_bytes(&repo.workspace, &repo.slug, &revision, path)
         .await?;
     spinner.finish();
 
     let fmt = make_formatter(g);
     if g.json {
+        // JSON can only carry text.
+        let content = String::from_utf8(bytes).map_err(|_| {
+            BitbucketError::Other(format!(
+                "{path} is not valid UTF-8 text, so it cannot be shown as JSON; \
+                 omit --json to write the raw bytes"
+            ))
+        })?;
         let out = SrcCatOut {
             path: path.to_string(),
             git_ref: resolved_ref,
@@ -50,9 +58,20 @@ pub async fn cat(g: &GlobalArgs, path: &str, git_ref: Option<&str>) -> Result<()
         };
         fmt.print(&out, "")
     } else {
-        // Exact bytes when redirected; escape-sanitized on a terminal.
-        crate::output::print_raw(&content)
+        print_file_bytes(&bytes)
     }
+}
+
+/// Write file content: exact bytes (binary included) when stdout is
+/// redirected, escape-sanitized text on a terminal.
+pub(crate) fn print_file_bytes(bytes: &[u8]) -> Result<()> {
+    if std::io::stdout().is_terminal() {
+        return crate::output::print_raw(&String::from_utf8_lossy(bytes));
+    }
+    let mut out = std::io::stdout().lock();
+    out.write_all(bytes)?;
+    out.flush()?;
+    Ok(())
 }
 
 pub async fn ls(g: &GlobalArgs, path: Option<&str>, git_ref: Option<&str>) -> Result<()> {

@@ -226,32 +226,6 @@ const SCHEMAS: &[(&str, &str, &str)] = &[
   }
 }"#,
     ),
-    (
-        "issue",
-        "JSON schema for `bbr issue list --json` output",
-        r#"{
-  "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "IssueListOut",
-  "type": "array",
-  "items": {
-    "type": "object",
-    "required": ["id", "title", "state", "kind", "priority", "comment_count", "votes"],
-    "properties": {
-      "id": { "type": "integer" },
-      "title": { "type": "string" },
-      "state": { "type": "string" },
-      "kind": { "type": "string" },
-      "priority": { "type": "string" },
-      "assignee": { "type": ["string", "null"] },
-      "reporter": { "type": ["string", "null"] },
-      "comment_count": { "type": "integer" },
-      "votes": { "type": "integer" },
-      "created_on": { "type": ["string", "null"] },
-      "url": { "type": ["string", "null"] }
-    }
-  }
-}"#,
-    ),
 ];
 
 pub fn run(g: &GlobalArgs, model: Option<&str>) -> Result<()> {
@@ -269,7 +243,7 @@ pub fn run(g: &GlobalArgs, model: Option<&str>) -> Result<()> {
             }
         } else {
             let available: Vec<&str> = SCHEMAS.iter().map(|(n, _, _)| *n).collect();
-            Err(BitbucketError::Other(format!(
+            Err(BitbucketError::Usage(format!(
                 "Unknown schema model '{m}'. Available: {}",
                 available.join(", ")
             )))

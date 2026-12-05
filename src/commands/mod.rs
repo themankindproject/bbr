@@ -100,6 +100,7 @@ fn resolve_repo_unchecked(g: &GlobalArgs) -> Result<RepoIdentity> {
         (None, Some(slug)) => {
             let ws = context
                 .map(|entry| entry.workspace)
+                .or_else(default_workspace)
                 .or_else(|| current_repo().ok().map(|r| r.workspace));
             match ws {
                 Some(ws) => Ok(RepoIdentity {
@@ -108,7 +109,8 @@ fn resolve_repo_unchecked(g: &GlobalArgs) -> Result<RepoIdentity> {
                 }),
                 None => Err(BitbucketError::Git(
                     "--slug was provided but the workspace could not be resolved \
-                     (no active context workspace, no git remote). Pass --workspace too."
+                     (no active context workspace, no default workspace, no git remote). \
+                     Pass --workspace too."
                         .into(),
                 )),
             }
@@ -121,9 +123,64 @@ fn resolve_repo_unchecked(g: &GlobalArgs) -> Result<RepoIdentity> {
                     None => current_repo()?.slug,
                 },
             }),
-            None => current_repo(),
+            // A saved default workspace (`bbr config set workspace`) replaces
+            // the workspace half of the git remote, like `--workspace` does;
+            // the slug still comes from git.
+            None => match default_workspace() {
+                Some(workspace) => Ok(RepoIdentity {
+                    workspace,
+                    slug: current_repo()?.slug,
+                }),
+                None => current_repo(),
+            },
         },
     }
+}
+
+/// Resolve only the workspace, for workspace-scoped commands (code search,
+/// dashboard, repo create/delete/audit). Unlike [`resolve_repo`], a
+/// repository slug is never required: `--workspace`/`BB_WORKSPACE`, then
+/// the active context, then the default workspace saved by
+/// `bbr config set workspace`, then the git remote.
+pub fn resolve_workspace(g: &GlobalArgs) -> Result<String> {
+    let workspace = if let Some(ws) = &g.workspace {
+        ws.clone()
+    } else if let Some(entry) = active_repo_context()? {
+        entry.workspace
+    } else if let Some(ws) = default_workspace() {
+        ws
+    } else {
+        current_repo().map(|r| r.workspace).map_err(|_| {
+            BitbucketError::Git(
+                "could not resolve the workspace (no --workspace, no active context, \
+                 no default workspace, no Bitbucket git remote). Pass --workspace or run \
+                 `bbr config set workspace <ws>`."
+                    .into(),
+            )
+        })?
+    };
+    git::validate_workspace(&workspace)?;
+    Ok(workspace)
+}
+
+/// The default workspace stored by `bbr config set workspace`, if any.
+///
+/// It sits below flags/env and the active context and above git detection.
+/// A credentials file that cannot be parsed is ignored here (every command
+/// that needs credentials reports that itself); so is a blank value.
+fn default_workspace() -> Option<String> {
+    let creds = match crate::config::load_credentials() {
+        Ok(creds) => creds?,
+        Err(e) => {
+            crate::log_debug!("ignoring default workspace: {e}");
+            return None;
+        }
+    };
+    creds
+        .default
+        .workspace
+        .map(|ws| ws.trim().to_string())
+        .filter(|ws| !ws.is_empty())
 }
 
 /// None means no active context was selected, not that its configuration failed.
@@ -270,12 +327,28 @@ pub fn table_or_empty(row_count: usize, empty: &str, table: String) -> String {
     }
 }
 
+/// Whether `BBR_QUIET` asks for quiet output. Read like the `--quiet` flag's
+/// own `env` binding: empty and false-like values (`0`, `false`, `no`, `off`)
+/// mean "not quiet".
+fn quiet_from_env() -> bool {
+    match std::env::var("BBR_QUIET") {
+        Ok(v) => {
+            let v = v.trim();
+            !(v.is_empty()
+                || ["0", "n", "no", "f", "false", "off"]
+                    .iter()
+                    .any(|f| v.eq_ignore_ascii_case(f)))
+        }
+        Err(_) => false,
+    }
+}
+
 /// Create a spinner if stdout is a TTY and we're not in JSON or quiet mode.
 ///
 /// Pass `g.quiet` as the `quiet` argument. The spinner is hidden when either
 /// `json` or `quiet` is true, or when the `BBR_QUIET` env var is set.
 pub fn make_spinner(json: bool, quiet: bool) -> ProgressBar {
-    if json || quiet || std::env::var_os("BBR_QUIET").is_some() {
+    if json || quiet || quiet_from_env() {
         ProgressBar::hidden()
     } else {
         let pb = ProgressBar::new_spinner();
@@ -419,8 +492,11 @@ pub fn truncate(s: &str, n: usize) -> String {
 
 /// Prompt the user for a yes/no confirmation on stderr.
 /// Returns `true` if the user typed `y` or `yes`.
+///
+/// The prompt often embeds remote text (a PR title, a branch name), so it is
+/// sanitized before it reaches the terminal.
 pub async fn confirm(msg: &str) -> Result<bool> {
-    let msg = msg.to_string();
+    let msg = crate::output::sanitize_human_output(msg).into_owned();
     tokio::task::spawn_blocking(move || {
         use std::io::{BufRead, Write};
         let mut out = std::io::stderr().lock();
@@ -448,13 +524,34 @@ pub async fn confirm(msg: &str) -> Result<bool> {
 /// such a command, then call [`confirm_destructive`] once the details are in
 /// hand to run the actual prompt.
 pub fn ensure_confirmable(yes: bool, action: &str) -> Result<()> {
-    if yes || std::io::stdin().is_terminal() {
+    if yes {
         return Ok(());
     }
+    let why = match prompt_block(std::io::stdin().is_terminal(), no_interactive()) {
+        None => return Ok(()),
+        Some(why) => why,
+    };
     Err(BitbucketError::Usage(format!(
-        "{action} needs confirmation, but stdin is not a terminal.\n\
+        "{action} needs confirmation, but {why}.\n\
          Pass --yes to proceed non-interactively."
     )))
+}
+
+/// Whether `BBR_NO_INTERACTIVE` is set: bbr must never prompt, even on a
+/// terminal (agents drive bbr through a PTY and would block on `[y/N]`).
+pub fn no_interactive() -> bool {
+    std::env::var_os("BBR_NO_INTERACTIVE").is_some()
+}
+
+/// Why a confirmation prompt cannot be shown, or `None` when it can.
+fn prompt_block(stdin_is_terminal: bool, no_interactive: bool) -> Option<&'static str> {
+    if no_interactive {
+        Some("BBR_NO_INTERACTIVE is set")
+    } else if !stdin_is_terminal {
+        Some("stdin is not a terminal")
+    } else {
+        None
+    }
 }
 
 /// Gate a destructive action on an explicit confirmation.
@@ -478,7 +575,29 @@ pub async fn confirm_destructive(_g: &GlobalArgs, yes: bool, action: &str) -> Re
         return Ok(true);
     }
     ensure_confirmable(yes, action)?;
-    confirm(&format!("{action}? [y/N] ")).await
+    confirm(&confirm_prompt(action)).await
+}
+
+/// `Action? [y/N] `. Callers phrase actions either way (`Merge PR #5` or
+/// `Delete branches? (y/n): `); strip a trailing question/hint so the prompt
+/// never reads `...?? [y/N]`.
+fn confirm_prompt(action: &str) -> String {
+    let mut action = action.trim_end();
+    loop {
+        let trimmed = action
+            .trim_end_matches(':')
+            .trim_end()
+            .trim_end_matches("(y/n)")
+            .trim_end_matches("[y/N]")
+            .trim_end()
+            .trim_end_matches('?')
+            .trim_end();
+        if trimmed == action {
+            break;
+        }
+        action = trimmed;
+    }
+    format!("{action}? [y/N] ")
 }
 
 /// The standard result for a declined action.
@@ -494,6 +613,16 @@ pub fn aborted() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirm_prompts_never_double_the_question_mark() {
+        assert_eq!(confirm_prompt("Merge PR #5"), "Merge PR #5? [y/N] ");
+        assert_eq!(
+            confirm_prompt("Delete 3 branch targets? (y/n): "),
+            "Delete 3 branch targets? [y/N] "
+        );
+        assert_eq!(confirm_prompt("Remove alice?"), "Remove alice? [y/N] ");
+    }
 
     #[test]
     fn human_duration_seconds_only() {
@@ -614,6 +743,37 @@ mod tests {
         assert_eq!(strip_final_newline("  s3cret  \r\n"), "  s3cret  ");
         assert_eq!(strip_final_newline("secret"), "secret");
         assert_eq!(strip_final_newline(""), "");
+    }
+
+    #[test]
+    fn prompting_is_blocked_by_no_interactive_even_on_a_terminal() {
+        assert_eq!(prompt_block(true, false), None);
+        assert_eq!(
+            prompt_block(true, true),
+            Some("BBR_NO_INTERACTIVE is set"),
+            "a TTY must not bypass BBR_NO_INTERACTIVE"
+        );
+        assert_eq!(prompt_block(false, false), Some("stdin is not a terminal"));
+        assert_eq!(prompt_block(false, true), Some("BBR_NO_INTERACTIVE is set"));
+    }
+
+    #[test]
+    fn quiet_env_follows_boolean_spelling() {
+        let _guard = crate::test_support::env_lock();
+        for (value, expected) in [
+            ("1", true),
+            ("true", true),
+            ("yes", true),
+            ("", false),
+            ("0", false),
+            ("false", false),
+            ("OFF", false),
+        ] {
+            std::env::set_var("BBR_QUIET", value);
+            assert_eq!(quiet_from_env(), expected, "BBR_QUIET={value:?}");
+        }
+        std::env::remove_var("BBR_QUIET");
+        assert!(!quiet_from_env());
     }
 
     #[test]

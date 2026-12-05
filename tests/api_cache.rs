@@ -391,9 +391,11 @@ async fn verbose_json_errors_do_not_print_response_bodies_or_query_values() {
         .env("BITBUCKET_TOKEN", "fake-token")
         .env("BITBUCKET_API_BASE", server.uri())
         .env("RUST_LOG", "debug")
+        // POST: a GET of a non-JSON body is now printed verbatim (that is the
+        // request), so the decode-failure path is exercised through a mutation.
         .args([
             "api",
-            "GET",
+            "POST",
             "/bad-json?private=FAKE_QUERY_SECRET",
             "--json",
             "-vv",

@@ -2,7 +2,7 @@
 
 use bbr::{api::BitbucketClient, auth::Credentials};
 use serde_json::{json, Value};
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{body_json, body_partial_json, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 fn client(server: &MockServer) -> BitbucketClient {
@@ -33,28 +33,56 @@ fn command(home: &tempfile::TempDir, server: &MockServer) -> assert_cmd::Command
     cmd
 }
 
+fn hit(i: u32) -> Value {
+    json!({
+        "path": format!("file-{i}.rs"),
+        "name": format!("file-{i}.rs"),
+        "matched_chunks": [{
+            "source_code": "// before\nfound\n",
+            "line_range": {"start": 6, "end": 7},
+            "matched_line_numbers": [7],
+            "matched_ranges": [[7, 0, 5]]
+        }]
+    })
+}
+
 #[tokio::test]
 async fn search_follows_cursors_and_keeps_total_independent_of_limit() {
     for limit in [1u32, 3, 101] {
         let server = MockServer::start().await;
         let home = tempfile::tempdir().unwrap();
-        let hit = |i| json!({"file":{"path":format!("file-{i}.rs")},"content":[{"lines":[{"line":7,"segments":[{"text":"found"}]}]}]});
-        Mock::given(path("/workspaces/ws/search/code"))
-            .and(query_param("search_query", "test repo:repo"))
-            .and(query_param("pagelen", limit.min(100).to_string()))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "size": 999, "values":[hit(1),hit(2)],
-                "next":format!("{}/more-search?cursor=a%2Bb", server.uri())
+        // Continuation page: same term/filter, plus request_id and the cursor.
+        // Registered first so it wins over the (more general) first-page mock.
+        Mock::given(method("POST"))
+            .and(path("/workspaces/ws/codesearch"))
+            .and(body_partial_json(json!({
+                "query": {"search_term": "test", "filters": {"attribute": "repository", "eq": "repo"}},
+                "config": {"max_results": limit.saturating_sub(2)},
+                "request_id": "req-1",
+                "pagination": {"next_cursor": "cur+1"}
             })))
-            .expect(1)
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "req-1",
+                "metadata": {"total_count": 1000},
+                "pagination": {"has_more": false},
+                "matched_files": (3..=104).map(hit).collect::<Vec<_>>()
+            })))
+            .expect(if limit <= 2 { 0 } else { 1 })
             .mount(&server)
             .await;
-        Mock::given(path("/more-search"))
-            .and(query_param("cursor", "a+b"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "size":1000,"values":(3..=104).map(hit).collect::<Vec<_>>()
+        Mock::given(method("POST"))
+            .and(path("/workspaces/ws/codesearch"))
+            .and(body_partial_json(json!({
+                "query": {"search_term": "test", "filters": {"attribute": "repository", "eq": "repo"}},
+                "config": {"max_results": limit.min(100)}
             })))
-            .expect(if limit == 1 { 0 } else { 1 })
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "req-1",
+                "metadata": {"total_count": 999},
+                "pagination": {"has_more": true, "next_cursor": "cur+1"},
+                "matched_files": [hit(1), hit(2)]
+            })))
+            .expect(1)
             .mount(&server)
             .await;
         let output = command(&home, &server)
@@ -83,10 +111,12 @@ async fn search_follows_cursors_and_keeps_total_independent_of_limit() {
         let rows = result["results"].as_array().unwrap();
         assert_eq!(rows.len(), limit as usize);
         assert_eq!(rows.last().unwrap()["file"], format!("file-{limit}.rs"));
+        // Snippets come from the chunk's source at the matched line number.
         assert_eq!(
             rows.last().unwrap()["content_matches"][0],
             format!("file-{limit}.rs:7  found")
         );
+        server.verify().await;
     }
 }
 
@@ -94,15 +124,21 @@ async fn search_follows_cursors_and_keeps_total_independent_of_limit() {
 async fn search_continuation_error_does_not_return_a_partial_success() {
     let server = MockServer::start().await;
     let home = tempfile::tempdir().unwrap();
-    Mock::given(path("/workspaces/ws/search/code"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "size":2,"values":[{"file":{"path":"one"}}],"next":format!("{}/failed",server.uri())
-        })))
+    Mock::given(method("POST"))
+        .and(path("/workspaces/ws/codesearch"))
+        .and(body_partial_json(json!({"request_id": "req-1"})))
+        .respond_with(ResponseTemplate::new(403))
         .expect(1)
         .mount(&server)
         .await;
-    Mock::given(path("/failed"))
-        .respond_with(ResponseTemplate::new(403))
+    Mock::given(method("POST"))
+        .and(path("/workspaces/ws/codesearch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "req-1",
+            "metadata": {"total_count": 2},
+            "pagination": {"has_more": true, "next_cursor": "c"},
+            "matched_files": [hit(1)]
+        })))
         .expect(1)
         .mount(&server)
         .await;
@@ -112,6 +148,104 @@ async fn search_continuation_error_does_not_return_a_partial_success() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
+}
+
+#[tokio::test]
+async fn search_posts_the_documented_body_and_needs_only_a_workspace() {
+    let server = MockServer::start().await;
+    let home = tempfile::tempdir().unwrap();
+    Mock::given(method("POST"))
+        .and(path("/workspaces/ws/codesearch"))
+        .and(body_json(json!({
+            "query": {"search_term": "TODO"},
+            "config": {"max_results": 20}
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "r",
+            "metadata": {"total_count": 7},
+            "repositories": [{"url": "https://bitbucket.org/ws/svc", "host": "bitbucket.org", "ns": "ws", "name": "svc"}],
+            "matched_files": [{
+                "path": "src/lib.rs",
+                "url": "https://bitbucket.org/ws/svc/src/abc/src/lib.rs",
+                "matched_chunks": [{
+                    "source_code": "fn a() {}\n// TODO: later\n",
+                    "line_range": {"start": 41, "end": 42},
+                    "matched_line_numbers": [42]
+                }]
+            }]
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    // No repo slug anywhere (not a git checkout, BB_SLUG unset): a search is
+    // workspace-scoped and must still work.
+    let output = command(&home, &server)
+        .env_remove("BB_SLUG")
+        .args(["search", "TODO"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("7 result(s) for 'TODO'"), "{text}");
+    assert!(text.contains("src/lib.rs  (svc)"), "{text}");
+    assert!(text.contains("src/lib.rs:42  // TODO: later"), "{text}");
+
+    let output = command(&home, &server)
+        .env_remove("BB_SLUG")
+        .args(["search", "TODO", "--json"])
+        .output()
+        .unwrap();
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["results"][0]["repository"], "svc");
+    assert_eq!(
+        result["results"][0]["content_matches"][0],
+        "src/lib.rs:42  // TODO: later"
+    );
+    // Only the replacement endpoint is ever called (never the removed GET).
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|r| r.method.as_str() == "POST" && r.url.path() == "/workspaces/ws/codesearch"));
+}
+
+#[tokio::test]
+async fn search_access_errors_explain_the_api_token_requirement() {
+    let server = MockServer::start().await;
+    let home = tempfile::tempdir().unwrap();
+    Mock::given(method("POST"))
+        .and(path("/workspaces/ws/codesearch"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "type": "error", "error": {"message": "unsupported credential"}
+        })))
+        .mount(&server)
+        .await;
+    let output = command(&home, &server)
+        .args(["search", "test"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("app passwords"), "{stderr}");
+    assert!(stderr.contains("read:workspace:bitbucket"), "{stderr}");
+}
+
+#[tokio::test]
+async fn search_rejects_blank_queries_without_a_request() {
+    let server = MockServer::start().await;
+    let home = tempfile::tempdir().unwrap();
+    let output = command(&home, &server)
+        .args(["search", "   "])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(64));
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 fn pr(i: u64) -> Value {
@@ -263,7 +397,7 @@ async fn ci_tests_can_select_a_named_step_on_a_later_page() {
     .mount(&server)
     .await;
     Mock::given(path(
-        "/repositories/ws/repo/pipelines/%7Bpipe%7D/steps/step-2/test_cases",
+        "/repositories/ws/repo/pipelines/%7Bpipe%7D/steps/step-2/test_reports/test_cases",
     ))
     .respond_with(
         ResponseTemplate::new(200)

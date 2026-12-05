@@ -1,7 +1,6 @@
 //! Bitbucket Cloud REST API client and typed endpoint modules.
 
 pub mod deploy;
-pub mod issue;
 pub mod pipeline;
 pub mod pr;
 pub mod repo;
@@ -94,31 +93,29 @@ pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 /// loader, a wrapper script, a container env) could redirect the token to a
 /// plaintext endpoint. Plain `http` is therefore allowed only for loopback
 /// hosts, which is what integration tests and a local proxy use.
+///
+/// The URL is parsed with the same parser the HTTP client uses, so the host
+/// that is checked is the host that is contacted. Splitting the authority by
+/// hand is unsafe: URL parsers treat `\` like `/` for http(s), so
+/// `http://evil.example\@127.0.0.1` looks loopback to a hand-rolled split but
+/// connects to `evil.example`.
 fn validate_api_base(base_url: &str) -> Result<()> {
     let trimmed = base_url.trim();
-    let Some((scheme, rest)) = trimmed.split_once("://") else {
+    if !trimmed.contains("://") {
         return Err(BitbucketError::Usage(format!(
             "invalid API base URL '{base_url}': expected an https:// URL"
         )));
-    };
+    }
+    let url = reqwest::Url::parse(trimmed)
+        .map_err(|e| BitbucketError::Usage(format!("invalid API base URL '{base_url}': {e}")))?;
+    let host = url.host_str().unwrap_or_default();
 
-    // Authority is everything up to the first path/query/fragment separator.
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    // Strip any userinfo (`user:pass@host`) and port.
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host = if let Some(h) = host_port.strip_prefix('[') {
-        // IPv6 literal: `[::1]:8080`
-        h.split(']').next().unwrap_or_default().to_string()
-    } else {
-        host_port.split(':').next().unwrap_or_default().to_string()
-    };
-
-    match scheme.to_ascii_lowercase().as_str() {
+    match url.scheme() {
         "https" if !host.is_empty() => Ok(()),
         "https" => Err(BitbucketError::Usage(format!(
             "invalid API base URL '{base_url}': missing host"
         ))),
-        "http" if is_loopback_host(&host) => Ok(()),
+        "http" if is_loopback_host(host) => Ok(()),
         "http" => Err(BitbucketError::Usage(format!(
             "refusing to send credentials over plaintext http to '{host}'.\n\
              Use an https:// API base URL."
@@ -129,12 +126,20 @@ fn validate_api_base(base_url: &str) -> Result<()> {
     }
 }
 
-/// Whether `host` refers to the local machine.
+/// Whether `host` (as serialized by the URL parser: lowercase names, dotted
+/// IPv4, bracketed IPv6) refers to the local machine.
 fn is_loopback_host(host: &str) -> bool {
-    matches!(
-        host.to_ascii_lowercase().as_str(),
-        "localhost" | "127.0.0.1" | "::1" | "0.0.0.0"
-    )
+    use std::net::IpAddr;
+
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Ok(IpAddr::V6(ip)) => ip.is_loopback(),
+        Err(_) => false,
+    }
 }
 
 /// Read a response body into a `String`, refusing to buffer more than
@@ -145,6 +150,17 @@ fn is_loopback_host(host: &str) -> bool {
 /// `Content-Length` up front and then enforces the cap again on every streamed
 /// chunk, so a chunked response with no declared length is still bounded.
 async fn read_body_capped(resp: reqwest::Response, path: &str) -> Result<String> {
+    let buf = read_bytes_capped(resp, path).await?;
+    String::from_utf8(buf).map_err(|e| {
+        BitbucketError::Other(format!(
+            "response body for [{path}] is not valid UTF-8: {e}"
+        ))
+    })
+}
+
+/// Byte-exact variant of [`read_body_capped`] for bodies that may hold
+/// arbitrary bytes (binary files, pipeline logs). Same size cap.
+async fn read_bytes_capped(resp: reqwest::Response, path: &str) -> Result<Vec<u8>> {
     if let Some(len) = resp.content_length() {
         if len > MAX_RESPONSE_BYTES as u64 {
             return Err(oversized_body_err(len as usize, path));
@@ -159,11 +175,7 @@ async fn read_body_capped(resp: reqwest::Response, path: &str) -> Result<String>
         }
         buf.extend_from_slice(&chunk);
     }
-    String::from_utf8(buf).map_err(|e| {
-        BitbucketError::Other(format!(
-            "response body for [{path}] is not valid UTF-8: {e}"
-        ))
-    })
+    Ok(buf)
 }
 
 fn oversized_body_err(size: usize, path: &str) -> BitbucketError {
@@ -613,6 +625,62 @@ impl BitbucketClient {
         Ok(all)
     }
 
+    /// Like [`Self::fetch_all_pages`], but keeps only values for which
+    /// `keep` is true, stopping once `limit` matches are collected. At most
+    /// `max_scan` values are examined; the flag is `true` when that cap
+    /// stopped the scan before the collection was exhausted.
+    pub async fn fetch_filtered<T, F>(
+        &self,
+        path: &str,
+        limit: usize,
+        max_scan: usize,
+        keep: F,
+    ) -> Result<(Vec<T>, bool)>
+    where
+        T: DeserializeOwned,
+        F: Fn(&T) -> bool,
+    {
+        let mut matched = Vec::new();
+        if limit == 0 {
+            return Ok((matched, false));
+        }
+        let mut scanned = 0usize;
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(strip_base(&self.url(path), &self.base_url)?);
+        let mut page: Paginated<T> = self.send(Method::GET, path, None).await?;
+        let mut pages = 1;
+        loop {
+            for value in page.values {
+                if scanned >= max_scan {
+                    return Ok((matched, true));
+                }
+                scanned += 1;
+                if keep(&value) {
+                    matched.push(value);
+                    if matched.len() >= limit {
+                        return Ok((matched, false));
+                    }
+                }
+            }
+            let Some(next_url) = page.next else {
+                return Ok((matched, false));
+            };
+            if pages >= MAX_PAGINATION_PAGES {
+                return Err(BitbucketError::Other(format!(
+                    "pagination exceeded the {MAX_PAGINATION_PAGES}-page safety limit; narrow the query or lower --limit"
+                )));
+            }
+            let next_path = strip_base(&next_url, &self.base_url)?;
+            if !seen.insert(next_path.clone()) {
+                return Err(BitbucketError::Other(
+                    "pagination cycle detected; the API repeated a next link".into(),
+                ));
+            }
+            page = self.send(Method::GET, &next_path, None).await?;
+            pages += 1;
+        }
+    }
+
     /// Issue a GET request with a `Range: bytes={start}-` header and return
     /// the raw text body. Returns an empty string when the server responds
     /// with 416 (Range Not Satisfiable), meaning we've already fetched all
@@ -639,30 +707,67 @@ impl BitbucketClient {
         path: &str,
         start_byte: u64,
     ) -> Result<(String, bool)> {
+        let (bytes, honored) = self.send_raw_range_bytes(path, start_byte).await?;
+        let body = String::from_utf8(bytes).map_err(|e| {
+            BitbucketError::Other(format!(
+                "response body for [{path}] is not valid UTF-8: {e}"
+            ))
+        })?;
+        Ok((body, honored))
+    }
+
+    /// Byte-exact variant of [`Self::send_raw_range_checked`]: no UTF-8
+    /// validation, so a log holding arbitrary bytes still streams and byte
+    /// offsets stay exact. `true` means HTTP 206 (or 416: nothing past
+    /// `start_byte`); `false` means the server ignored the range and sent
+    /// the whole representation.
+    pub async fn send_raw_range_bytes(
+        &self,
+        path: &str,
+        start_byte: u64,
+    ) -> Result<(Vec<u8>, bool)> {
+        self.range_request(path, format!("bytes={start_byte}-"))
+            .await
+    }
+
+    /// Fetch the *last* `suffix_len` bytes (`Range: bytes=-N`). When the
+    /// server ignores the range (`false`), the body is the whole
+    /// representation and the caller must keep only its tail. A
+    /// representation shorter than `suffix_len` comes back whole as a 206.
+    pub async fn send_raw_suffix_bytes(
+        &self,
+        path: &str,
+        suffix_len: u64,
+    ) -> Result<(Vec<u8>, bool)> {
+        if suffix_len == 0 {
+            return Ok((Vec::new(), true));
+        }
+        self.range_request(path, format!("bytes=-{suffix_len}"))
+            .await
+    }
+
+    async fn range_request(&self, path: &str, range_hdr: String) -> Result<(Vec<u8>, bool)> {
         let path = path.to_string();
-        let range_hdr = format!("bytes={start_byte}-");
         self.with_retries(&path, || {
             let path = path.clone();
             let range_hdr = range_hdr.clone();
             async move {
                 let url = self.url(&path);
-                let resp = self
+                let req = self
                     .inner
                     .request(Method::GET, &url)
                     .header(AUTHORIZATION, self.auth_header_value())
                     .header(ACCEPT, "*/*")
-                    .header("Range", range_hdr.as_str())
-                    .send()
-                    .await
-                    .map_err(BitbucketError::Http)?;
+                    .header("Range", range_hdr.as_str());
+                let resp = self.send_request(req, &Method::GET).await?;
                 let status = resp.status();
                 let headers = resp.headers().clone();
                 self.update_rate_limit(&headers);
                 let retry_after = Self::retry_after_secs(&headers);
                 if status == StatusCode::RANGE_NOT_SATISFIABLE {
-                    return Ok(RetryOutcome::Done(Ok((String::new(), true))));
+                    return Ok(RetryOutcome::Done(Ok((Vec::new(), true))));
                 }
-                let body = read_body_capped(resp, &path).await?;
+                let body = read_bytes_capped(resp, &path).await?;
                 if status == StatusCode::PARTIAL_CONTENT {
                     return Ok(RetryOutcome::Done(Ok((body, true))));
                 }
@@ -672,7 +777,46 @@ impl BitbucketClient {
                     // byte window.
                     return Ok(RetryOutcome::Done(Ok((body, false))));
                 }
-                let err = map_error(status, &body, &path);
+                let err = map_error(status, &String::from_utf8_lossy(&body), &path);
+                if Self::is_retryable_error(&err, &Method::GET) {
+                    Ok(RetryOutcome::Retry {
+                        err,
+                        retry_after_secs: retry_after,
+                    })
+                } else {
+                    Ok(RetryOutcome::Done(Err(err)))
+                }
+            }
+        })
+        .await
+    }
+
+    /// GET a raw body as bytes, with no UTF-8 validation and no ETag cache.
+    /// Use for content that may be binary or hold arbitrary bytes (file
+    /// contents, pipeline logs); [`Self::send_raw`] rejects non-UTF-8.
+    pub async fn send_raw_bytes(&self, path: &str, accept: &str) -> Result<Vec<u8>> {
+        let path = path.to_string();
+        let accept = accept.to_string();
+        self.with_retries(&path, || {
+            let path = path.clone();
+            let accept = accept.clone();
+            async move {
+                let url = self.url(&path);
+                let req = self
+                    .inner
+                    .request(Method::GET, &url)
+                    .header(AUTHORIZATION, self.auth_header_value())
+                    .header(ACCEPT, accept.as_str());
+                let resp = self.send_request(req, &Method::GET).await?;
+                let status = resp.status();
+                let headers = resp.headers().clone();
+                self.update_rate_limit(&headers);
+                let retry_after = Self::retry_after_secs(&headers);
+                let body = read_bytes_capped(resp, &path).await?;
+                if status.is_success() {
+                    return Ok(RetryOutcome::Done(Ok(body)));
+                }
+                let err = map_error(status, &String::from_utf8_lossy(&body), &path);
                 if Self::is_retryable_error(&err, &Method::GET) {
                     Ok(RetryOutcome::Retry {
                         err,
@@ -974,6 +1118,19 @@ pub fn map_error(status: StatusCode, body: &str, path: &str) -> BitbucketError {
             };
             BitbucketError::NotFound(msg)
         }
+        // Bitbucket answers 410 for endpoints it has removed outright (for
+        // example the issue tracker and the legacy code-search API). That is
+        // not a typo in an ID, so say so instead of printing a bare status.
+        StatusCode::GONE => {
+            let detail = if full.is_empty() || full.starts_with("HTTP ") {
+                String::new()
+            } else {
+                format!(" {full}")
+            };
+            BitbucketError::NotFound(format!(
+                "HTTP 410 Gone: this Bitbucket Cloud API has been removed.{detail} [{path}]"
+            ))
+        }
         StatusCode::TOO_MANY_REQUESTS => {
             BitbucketError::RateLimit(format!("HTTP {status}: {full} [{path}]"))
         }
@@ -1252,6 +1409,84 @@ mod tests {
         let body = "rate limit exceeded";
         let err = map_error(StatusCode::TOO_MANY_REQUESTS, body, "/pipelines/");
         assert!(matches!(err, BitbucketError::RateLimit(_)));
+    }
+
+    #[test]
+    fn api_base_host_check_matches_the_host_that_is_contacted() {
+        // Backslash is a path separator to URL parsers: this connects to
+        // evil.example, not 127.0.0.1.
+        for hostile in [
+            r"http://evil.example\@127.0.0.1",
+            r"http://evil.example\@localhost/2.0",
+            r"http://user@evil.example\@[::1]:9/x",
+            "http://localhost.evil.example/2.0",
+            "http://127.0.0.1.evil.example/2.0",
+            "http://evil.example/2.0",
+        ] {
+            let err = validate_api_base(hostile).unwrap_err();
+            assert!(
+                matches!(err, BitbucketError::Usage(_)),
+                "{hostile} must be refused, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn api_base_allows_https_and_loopback_http() {
+        for ok in [
+            "https://api.bitbucket.org/2.0",
+            "HTTPS://API.bitbucket.org/2.0/",
+            "http://127.0.0.1:8080/2.0",
+            "http://localhost:3000",
+            "http://[::1]:9/2.0",
+            "http://0.0.0.0:1234",
+            " http://127.0.0.1:9/2.0 ",
+        ] {
+            validate_api_base(ok).unwrap_or_else(|e| panic!("{ok} should be allowed: {e:?}"));
+        }
+    }
+
+    #[test]
+    fn api_base_rejects_malformed_and_unsupported_urls() {
+        for bad in ["not-a-url", "https://", "ftp://x/2.0", "file:///tmp/x", ""] {
+            assert!(
+                matches!(validate_api_base(bad), Err(BitbucketError::Usage(_))),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_error_410_says_the_api_was_removed() {
+        let err = map_error(
+            StatusCode::GONE,
+            r#"{"error":{"message":"Resource removed"}}"#,
+            "/repositories/ws/r/issues",
+        );
+        match &err {
+            BitbucketError::NotFound(msg) => {
+                assert!(msg.starts_with("HTTP 410"), "{msg}");
+                assert!(msg.contains("has been removed"), "{msg}");
+                assert!(msg.contains("Resource removed"), "{msg}");
+                assert!(msg.contains("/repositories/ws/r/issues"), "{msg}");
+            }
+            other => panic!("expected NotFound for 410, got {other:?}"),
+        }
+        assert_eq!(err.exit_code(), crate::error::ExitCode::NotFound);
+        assert!(!BitbucketClient::is_retryable_error(&err, &Method::GET));
+    }
+
+    #[test]
+    fn map_error_5xx_display_carries_status_body_and_path() {
+        let err = map_error(
+            StatusCode::BAD_GATEWAY,
+            r#"{"error":{"message":"upstream exploded"}}"#,
+            "/repositories/ws/r",
+        );
+        let shown = err.to_string();
+        assert!(shown.contains("502"), "{shown}");
+        assert!(shown.contains("upstream exploded"), "{shown}");
+        assert!(shown.contains("/repositories/ws/r"), "{shown}");
     }
 
     #[test]

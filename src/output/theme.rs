@@ -66,11 +66,7 @@ impl Preset {
 impl Theme {
     pub fn current() -> &'static Theme {
         THEME.get_or_init(|| {
-            let colors = match COLOR_OVERRIDE.load(Ordering::Acquire) {
-                1 => false,
-                2 => true,
-                _ => Self::detect_colors(),
-            };
+            let colors = Self::resolve_colors();
             let unicode = match UNICODE_OVERRIDE.load(Ordering::Acquire) {
                 1 => false,
                 2 => true,
@@ -89,6 +85,28 @@ impl Theme {
                 light_bg,
             }
         })
+    }
+
+    /// The color decision: an explicit flag override, else environment and
+    /// TTY detection.
+    fn resolve_colors() -> bool {
+        match COLOR_OVERRIDE.load(Ordering::Acquire) {
+            1 => false,
+            2 => true,
+            _ => Self::detect_colors(),
+        }
+    }
+
+    /// Make the `colored` crate follow the theme's color decision.
+    ///
+    /// `colored` keeps its own process-wide switch, initialised from
+    /// `NO_COLOR`/`CLICOLOR`/TTY. Without this, `--color always` flipped
+    /// [`Theme::colors_enabled`] but every styled string was still rendered
+    /// plain when piped (or when `NO_COLOR` was set), and `--color never`
+    /// could not override `CLICOLOR_FORCE`. Call once, after the flag
+    /// overrides are registered and before any output.
+    pub fn apply_color_policy() {
+        colored::control::set_override(Self::resolve_colors());
     }
 
     /// Detect color support from environment variables and TTY state.
@@ -321,7 +339,8 @@ fn matches_ignore_ascii_case(s: &str, values: &[&str]) -> bool {
 ///
 /// Resolution order:
 /// 1. `$COLUMNS` environment variable (works everywhere including CI overrides).
-/// 2. `TIOCGWINSZ` ioctl on Unix (no subprocess, instant).
+/// 2. `TIOCGWINSZ` ioctl on Unix (no subprocess, instant); the console
+///    size via comfy-table's crossterm on other platforms (Windows).
 /// 3. Fall back to 80.
 pub fn terminal_width() -> Option<usize> {
     // 1. Respect explicit override (useful in CI and scripts).
@@ -347,7 +366,26 @@ pub fn terminal_width() -> Option<usize> {
         }
     }
 
+    // 3. Everywhere else (Windows): ask the console through crossterm, which
+    //    comfy-table already links; no extra dependency.
+    #[cfg(not(unix))]
+    {
+        if let Some(w) = console_width() {
+            return Some(w);
+        }
+    }
+
     None
+}
+
+/// Console width via comfy-table (crossterm `terminal::size`). It only reports
+/// a width when stdout is a terminal.
+#[cfg_attr(unix, allow(dead_code))]
+fn console_width() -> Option<usize> {
+    comfy_table::Table::new()
+        .width()
+        .filter(|w| *w > 0)
+        .map(usize::from)
 }
 
 /// Call `TIOCGWINSZ` on the given file descriptor and return the column count.

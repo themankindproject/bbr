@@ -26,7 +26,11 @@ impl Table {
             inner.load_preset(comfy_table::presets::ASCII_FULL);
         }
         inner.set_content_arrangement(ContentArrangement::Disabled);
-        if !theme.colors_enabled() {
+        if theme.colors_enabled() {
+            // `--color always` (or `CLICOLOR_FORCE`) must style even when
+            // stdout is a pipe, where comfy-table would otherwise suppress it.
+            inner.enforce_styling();
+        } else {
             inner.force_no_tty();
         }
         Self { inner }

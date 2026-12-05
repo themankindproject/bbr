@@ -226,9 +226,12 @@ completed `SUCCESSFUL` pipeline. A completed pipeline that did not succeed
 (`FAILED`, `ERROR`, `STOPPED`, `EXPIRED`) exits with code `5`; `paused` and
 `timed_out` exit with code `1`. The `failing_step` and `failure_log` fields
 appear when a completed pipeline did not succeed and `--logs` was not used.
-`failure_log` contains the last portion of the failing step's log (up to 64KB,
-fetched via an HTTP range request; the complete log is used when the server
-does not support ranges).
+`failure_log` contains the last portion of the failing step's log: at most the
+last 64 KiB (fetched with `Range: bytes=-65536`; if the server ignores ranges
+the whole log is downloaded but only its last 64 KiB is kept), cut to a line
+boundary. A log shorter than 64 KiB is returned whole. Bytes that are not valid
+UTF-8 appear as U+FFFD. The failing step is the first `FAILED`/`ERROR` step,
+else the first `STOPPED` one.
 
 ## `bbr ci logs --json`
 
@@ -236,9 +239,47 @@ does not support ranges).
 {
   "pipeline_uuid": "abc-123",
   "step": "step-1",
-  "log": "<raw log text>"
+  "step_name": "Run Tests",
+  "log": "<log text>"
 }
 ```
+
+Step logs are arbitrary bytes. `log` is their UTF-8 decoding with invalid bytes
+replaced by U+FFFD, so the document is always valid JSON; `--output FILE` writes
+the exact bytes instead.
+
+## `bbr ci rerun --json`
+
+Same shape as `bbr ci trigger --json` (`{ "branch": ..., "pipeline": { ... } }`),
+describing the **new** pipeline the re-run started (Bitbucket has no rerun
+endpoint, so a re-run is a new pipeline on the original's ref and commit).
+
+## `bbr deploy list --json` / `bbr deploy view --json`
+
+`deploy list` prints an array of deployments; `deploy view` prints
+`{ "deployment": { ... }, "pipeline_build", "commit_hash", "release_name", "release_url", "state_url" }`.
+Each deployment object:
+
+```json
+{
+  "uuid": "{d1}",
+  "environment": "production",
+  "state": "FAILED",
+  "pipeline_build": 7,
+  "commit_hash": "cafe1234abcd",
+  "last_update": "2026-08-30T10:05:00.123456+00:00"
+}
+```
+
+`state` is `IN_PROGRESS`, `UNDEPLOYED`, or, for a finished deployment, its
+outcome `SUCCESSFUL` / `FAILED` / `STOPPED` (Bitbucket reports these as
+`state.name = COMPLETED` with the outcome in `state.status`; a deployment that
+reports no status stays `COMPLETED`). `last_update` is the full timestamp as
+returned by the API (the text table shows only the date).
+
+`deploy view --wait` prints this receipt with the state the wait ended in, then
+exits `0` (ended without failing), `5` (`FAILED`/`STOPPED`) or `1` (still running
+when `--wait-timeout` elapsed; `0` means no limit).
 
 ## `bbr auth setup --json`
 
@@ -296,6 +337,64 @@ Emits a JSON array of check results. The command always exits 0 unless
 `status` is one of `"ok" | "warn" | "fail"`. Check names are stable; new
 checks may be added over time, so consume by name, not position.
 
+## `bbr config path --json` / `bbr config show --json`
+
+`config path` reports only the two file locations:
+
+```json
+{
+  "config_path": "/home/user/.config/bbr/config.toml",
+  "credentials_path": "/home/user/.config/bbr/credentials.toml"
+}
+```
+
+`config show` adds the stored values. `workspace` and `username` are `null`
+when not set (a default workspace can be stored before any login):
+
+```json
+{
+  "config_path": "...",
+  "credentials_path": "...",
+  "workspace": "my-ws",
+  "username": null,
+  "has_token": false
+}
+```
+
+## `bbr repo audit --json`
+
+```json
+{
+  "workspace": "ws",
+  "total_repos": 2,
+  "repos": [
+    {
+      "slug": "api",
+      "branch_restrictions_count": 4,
+      "has_approval_requirement": true,
+      "required_approvals": 2,
+      "has_default_reviewers": true,
+      "default_reviewer_count": 1,
+      "issues": [{ "severity": "info", "message": "Branch deletion allowed" }]
+    },
+    {
+      "slug": "locked-down",
+      "branch_restrictions_count": null,
+      "has_approval_requirement": null,
+      "required_approvals": null,
+      "has_default_reviewers": null,
+      "default_reviewer_count": null,
+      "issues": [{ "severity": "error", "message": "could not fetch branch restrictions: ..." }]
+    }
+  ],
+  "summary": { "total_issues": 2, "errors": 1, "warnings": 0, "info": 1 }
+}
+```
+
+The count and flag fields are `null` when the API call that supplies them
+failed: unknown is never reported as zero or `false`, and no "none configured"
+finding is raised for it. All repositories in the workspace are audited.
+
 ## Themes
 
 Diff and syntax-highlight colors follow a background preset:
@@ -334,6 +433,81 @@ The setting lives in `config.toml` under `[ui]` and applies to the next run.
   }
 ]
 ```
+
+## `bbr repo create --json`
+
+Same shape as `bbr repo info --json`. Repositories are created **private** unless
+`--public` is passed, so `private` is `true` by default.
+
+## `bbr search --json`
+
+```json
+{
+  "query": "TODO",
+  "total": 7,
+  "results": [
+    {
+      "file": "src/lib.rs",
+      "content_matches": ["src/lib.rs:42  // TODO: later"],
+      "repository": "svc",
+      "url": "https://bitbucket.org/ws/svc/src/abc123/src/lib.rs"
+    }
+  ]
+}
+```
+
+`total` is the server's approximate match count from the first page (never less
+than `results.length`); `results` is capped by `--limit`. `content_matches` has one
+`path:line  text` entry per matched line, ordered by line. `repository` and `url`
+are omitted when the API does not provide them.
+
+## `bbr src cat --json`
+
+```json
+{ "path": "Cargo.toml", "git_ref": "main", "content": "[package]\n..." }
+```
+
+`content` is text: a file that is not valid UTF-8 fails with an error (use
+`bbr src cat` without `--json` to get the exact bytes).
+
+## `bbr workspace list --json`
+
+```json
+{
+  "workspaces": [
+    { "slug": "myteam", "name": "myteam", "uuid": "{...}", "administrator": true }
+  ]
+}
+```
+
+`name` is the workspace name when the API returns one, otherwise the slug.
+`administrator` says whether you administer the workspace; `--role admin` lists
+only those.
+
+## `bbr update --json`
+
+```json
+{
+  "current_version": "0.4.1",
+  "latest_version": "v0.5.0",
+  "up_to_date": true,
+  "release_url": "https://github.com/themankindproject/bbr/releases/tag/v0.5.0",
+  "install_hint": null,
+  "installed": true,
+  "install_path": "/home/user/.local/bin/bbr"
+}
+```
+
+`bbr update --check` (or an already-current install) reports `installed: false` and
+omits `install_path`; `up_to_date` is `false` with an `install_hint` when a newer
+release exists. After a successful install `current_version` is the version that
+was running, `latest_version` is what is now installed, and `installed` is `true`.
+
+## `bbr issue`
+
+Removed: Bitbucket Cloud shut down its issue tracker (UI and API) on 2026-08-20.
+Every `bbr issue *` subcommand exits `1` without any request; with `--json` the
+error object on stderr has `"kind": "generic"`.
 
 ## `bbr commit status set --json`
 
@@ -402,15 +576,27 @@ The setting lives in `config.toml` under `[ui]` and applies to the next run.
 ```
 
 `status` values: `"added"`, `"deleted"`, `"modified"`, `"renamed"`.  
+`old_path` is `""` for `added` files and `new_path` is `""` for `deleted` files; for
+`renamed` files they are the old and new names. A pure copy (`copy from`/`copy to`)
+is reported as `added` (the source path is not kept; Bitbucket does not run copy
+detection).  
 `kind` values per line: `"context"`, `"addition"`, `"deletion"`.  
 `old_lineno` is `null` for additions; `new_lineno` is `null` for deletions.  
-`binary` is `true` for binary file changes (omitted when false).  
+`binary` is `true` for binary file changes (omitted when false). Bitbucket
+sends no `Binary files … differ` marker, so a changed file with no hunks is
+binary unless it is an empty file that was added or deleted, or a pure rename,
+copy or mode-only change (no content change).  
 `hunks` is empty for binary files or files with no parseable diff content.
 
-`--json` takes precedence over `--raw` / `--name-only` / `--name-status`:
-when `--json` is set the structured shape above is always emitted (never the
-legacy flat `{ "id", "diff" }` shape, which was ambiguous and produced
-corrupted stdout when combined with `--json`).
+`--raw` cannot be combined with `--json`: that is a usage error (exit `64`) with
+the normal error object on stderr. `--json` takes precedence over
+`--name-only` / `--name-status`: when `--json` is set the structured shape above
+is always emitted. `--file` and `-- PATHSPEC` narrow `files` and `summary` before
+output.
+
+`--name-status` (human output, not JSON) prints one line per file:
+`A<TAB>path`, `D<TAB>path`, `M<TAB>path`, and `R<TAB>old<TAB>new` for renames
+(git adds a similarity score, `R100`; Bitbucket reports none).
 
 ## `bbr pr stack land --json`
 
@@ -440,9 +626,15 @@ does not change the confirmed remote merge outcome.
 ```json
 {
   "declined": [101],
-  "branches_deleted": ["remote/feature-1", "local/feature-1"]
+  "branches_deleted": ["remote/feature-1", "local/feature-1"],
+  "branches_kept": ["feature-2"]
 }
 ```
+
+`branches_kept` lists local branches that were left in place because HEAD does
+not contain their commits (unmerged local work is never deleted); their PRs are
+declined and their remote branches deleted, so the abort still completes.
+Delete them with `git branch -D` once they are no longer needed.
 
 A partial abort emits this receipt on stdout, exits nonzero, and reports the error
 on stderr. `declined` includes previously-declined PRs reconciled during retry;
@@ -475,5 +667,5 @@ the reason in `error`.
 | 2 | auth error |
 | 3 | not found |
 | 4 | rate limited |
-| 5 | pipeline failed (`bbr ci watch`) or deployment failed (`bbr deploy view --wait` / `bbr deploy trigger --wait`) |
+| 5 | pipeline failed (`bbr ci watch`) or deployment failed (`bbr deploy view --wait`) |
 | 64 | usage error (invalid flags/arguments — distinct from operation failures) |

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
-use wiremock::matchers::{method, path, path_regex};
+use wiremock::matchers::{method, path, path_regex, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 fn pipeline(state: Value) -> Value {
@@ -34,8 +34,12 @@ where
     let polls = Arc::new(AtomicUsize::new(0));
     let state_at = Arc::new(state_at);
     let first = state_at(0);
+    // The branch filter is the plain `target.ref_name` parameter; BBQL
+    // (`q=`) is ignored by this endpoint, so the old request must not match.
     Mock::given(method("GET"))
         .and(path("/repositories/ws/repo/pipelines/"))
+        .and(query_param("target.ref_name", "main"))
+        .and(query_param_is_missing("q"))
         .respond_with(
             ResponseTemplate::new(200).set_body_json(json!({"values": [pipeline(first)]})),
         )
@@ -459,4 +463,177 @@ async fn failed_step_listing_is_reported_not_silently_empty() {
     assert!(out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("failed to list pipeline steps"), "{stderr}");
+}
+
+#[tokio::test]
+async fn sequential_steps_are_not_tagged_as_parallel() {
+    let server = MockServer::start().await;
+    mount_pipeline(&server, |n| {
+        if n < 1 {
+            json!({"name": "IN_PROGRESS"})
+        } else {
+            completed("SUCCESSFUL")
+        }
+    })
+    .await;
+    // One running step; the others have not started. Counting every
+    // non-terminal step as "parallel" tagged each line with "[build]".
+    mount_steps(
+        &server,
+        json!([
+            step("{s1}", "build", json!({"name": "IN_PROGRESS"})),
+            step("{s2}", "test", json!({"name": "PENDING"})),
+            step("{s3}", "deploy", json!({"name": "READY"}))
+        ]),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"/steps/%7Bs1%7D/log$"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("compiling crate\n"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"/steps/%7Bs[23]%7D/log$"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    let out = watch(&server, &["--logs"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("compiling crate"), "{stderr}");
+    assert!(
+        !stderr.contains("[build]"),
+        "sequential output was tagged: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn genuinely_parallel_steps_are_still_tagged() {
+    let server = MockServer::start().await;
+    mount_pipeline(&server, |n| {
+        if n < 1 {
+            json!({"name": "IN_PROGRESS"})
+        } else {
+            completed("SUCCESSFUL")
+        }
+    })
+    .await;
+    mount_steps(
+        &server,
+        json!([
+            step("{s1}", "build", json!({"name": "IN_PROGRESS"})),
+            step("{s2}", "lint", json!({"name": "IN_PROGRESS"}))
+        ]),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"/steps/%7Bs[12]%7D/log$"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("output\n"))
+        .mount(&server)
+        .await;
+
+    let out = watch(&server, &["--logs"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("[build]") && stderr.contains("[lint]"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn a_pipeline_that_vanishes_ends_the_watch_instead_of_polling_forever() {
+    let server = MockServer::start().await;
+    // Found once, then 404 on every poll. With no --wait-timeout the old loop
+    // warned and retried until killed.
+    Mock::given(method("GET"))
+        .and(path("/repositories/ws/repo/pipelines/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"values": [pipeline(json!({"name": "IN_PROGRESS"}))]})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/repositories/ws/repo/pipelines/%7Bp1%7D$"))
+        .respond_with(
+            ResponseTemplate::new(404).set_body_json(json!({"error": {"message": "gone"}})),
+        )
+        .mount(&server)
+        .await;
+    let started = Instant::now();
+    let out = watch(&server, &[]);
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "watch spun on a 404"
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn an_overflowing_wait_timeout_means_no_deadline_instead_of_a_panic() {
+    let server = MockServer::start().await;
+    mount_pipeline(&server, |_| completed("SUCCESSFUL")).await;
+    mount_steps(&server, json!([])).await;
+    let out = watch(
+        &server,
+        &["--json", "--wait-timeout", "18446744073709551615"],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("overflow"), "{stderr}");
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(receipt(&out)["outcome"], "completed");
+}
+
+#[tokio::test]
+async fn timed_out_watch_notifies_that_it_timed_out_not_that_it_reached_a_state() {
+    let server = MockServer::start().await;
+    mount_pipeline(&server, |_| json!({"name": "IN_PROGRESS"})).await;
+    mount_steps(&server, json!([])).await;
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("notified.txt");
+    let command = format!("command=printf '%s' %m > {}", file.display());
+    let out = watch(&server, &["--wait-timeout", "2", "--notify", &command]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = std::fs::read_to_string(&file).expect("the notify command ran");
+    assert_eq!(
+        text,
+        "pipeline for 'main' timed out after 2s (still IN_PROGRESS)"
+    );
+}
+
+#[tokio::test]
+async fn the_failing_step_is_the_failed_one_not_an_earlier_stopped_one() {
+    let server = MockServer::start().await;
+    mount_pipeline(&server, |_| completed("FAILED")).await;
+    mount_steps(
+        &server,
+        json!([
+            step("{s1}", "integration", completed("STOPPED")),
+            step("{s2}", "unit", completed("FAILED"))
+        ]),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"/log$"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    let out = watch(&server, &["--json"]);
+    assert_eq!(out.status.code(), Some(5));
+    assert_eq!(receipt(&out)["failing_step"]["name"], "unit");
 }

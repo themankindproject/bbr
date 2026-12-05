@@ -195,7 +195,7 @@ fn boolean_flags_accept_an_explicit_false() {
             "schedules",
             "create",
             "--cron",
-            "0 2 * * *",
+            "0 0 2 * * ? *",
             "--branch",
             "main",
             "--enabled=false",
@@ -227,7 +227,8 @@ fn auth_setup_requires_both_username_and_token() {
 // ---------------------------------------------------------------------------
 
 /// Destructive commands that must not act without `--yes` when stdin is not a
-/// terminal.
+/// terminal. (`deploy rollback` is not listed: it can no longer do anything,
+/// it fails up front with an explanation; see tests/deploy_cli.rs.)
 const DESTRUCTIVE: &[&[&str]] = &[
     &["pr", "merge", "999999"],
     &["pr", "decline", "999999"],
@@ -238,7 +239,6 @@ const DESTRUCTIVE: &[&[&str]] = &[
     &["ci", "schedules", "delete", "some-uuid"],
     &["ci", "rerun"],
     &["ci", "stop"],
-    &["deploy", "rollback", "some-env-uuid"],
     &["batch", "merge-approved"],
     &["batch", "rerun-failed"],
     &["batch", "cleanup-merged-branches"],
@@ -284,7 +284,6 @@ fn destructive_commands_reach_the_consent_gate() {
         &["ci", "schedules", "delete", "some-uuid"],
         &["ci", "rerun"],
         &["ci", "stop"],
-        &["deploy", "rollback", "some-env-uuid"],
         &["batch", "merge-approved"],
         &["batch", "rerun-failed"],
         &["batch", "cleanup-merged-branches"],
@@ -313,7 +312,6 @@ fn json_does_not_imply_consent() {
     for args in [
         vec!["pr", "merge", "999999", "--json"],
         vec!["repo", "delete", "some-repo", "--json"],
-        vec!["deploy", "rollback", "an-env", "--json"],
         vec!["batch", "merge-approved", "--json"],
     ] {
         let out = bbr().args(&args).write_stdin("").output().unwrap();
@@ -446,4 +444,97 @@ fn json_errors_go_to_stderr_as_structured_data() {
         parsed.pointer("/error/exit_code").is_some(),
         "error payload should carry an exit_code: {stderr}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Global flags and wiring
+// ---------------------------------------------------------------------------
+
+#[test]
+fn quiet_flag_reads_bbr_quiet_from_the_environment() {
+    let help = bbr().arg("--help").output().unwrap();
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        text.contains("BBR_QUIET"),
+        "help must document the env var: {text}"
+    );
+
+    // A blank BITBUCKET_USERNAME makes bbr log a WARN line before reporting
+    // that no credentials were found: a probe for "is logging silenced?".
+    let probe = || {
+        let mut cmd = bbr();
+        cmd.env("BITBUCKET_USERNAME", " ").args(["pr", "list"]);
+        cmd
+    };
+    let control = probe().output().unwrap();
+    assert_eq!(control.status.code(), Some(2), "no credentials found");
+    assert!(
+        String::from_utf8_lossy(&control.stderr).contains("WARN"),
+        "control run should log: {}",
+        String::from_utf8_lossy(&control.stderr)
+    );
+
+    let flag = probe().arg("--quiet").output().unwrap();
+    assert_eq!(flag.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&flag.stderr).contains("WARN"));
+    // Common spellings of "on" all work (and none is rejected as a usage error).
+    for on in ["1", "true", "yes", "on"] {
+        let env = probe().env("BBR_QUIET", on).output().unwrap();
+        assert_eq!(
+            env.status.code(),
+            Some(2),
+            "BBR_QUIET={on}: {}",
+            String::from_utf8_lossy(&env.stderr)
+        );
+        assert!(
+            !String::from_utf8_lossy(&env.stderr).contains("WARN"),
+            "BBR_QUIET={on} should silence logging: {}",
+            String::from_utf8_lossy(&env.stderr)
+        );
+    }
+    // False-like or empty values do not turn quiet mode on.
+    for off in ["0", "false", "off", ""] {
+        let out = probe().env("BBR_QUIET", off).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "BBR_QUIET={off:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("WARN"),
+            "BBR_QUIET={off:?} must not be quiet"
+        );
+    }
+}
+
+#[test]
+fn status_export_cannot_be_combined_with_watch_or_short() {
+    for other in ["--watch", "--short"] {
+        bbr()
+            .args(["status", "--export", "slack", other])
+            .assert()
+            .code(USAGE);
+    }
+}
+
+#[test]
+fn api_base_host_is_judged_like_the_http_client_would() {
+    // Backslash is a path separator to URL parsers: this base contacts
+    // evil.example, not the loopback address after the "@".
+    for base in [
+        r"http://evil.example\@127.0.0.1",
+        r"http://evil.example\@localhost:9/2.0",
+    ] {
+        let out = bbr()
+            .args(["--api-base", base, "pr", "list"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(USAGE), "{base}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("plaintext"),
+            "{base}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

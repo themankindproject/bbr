@@ -11,8 +11,12 @@ use crate::error::{BitbucketError, Result};
 /// Default timeout for git read operations (30 seconds).
 const GIT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Default timeout for git write operations (120 seconds).
+/// Default timeout for local git write operations (120 seconds).
 const GIT_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Timeout for git operations that transfer data over the network (fetch,
+/// push). Large pushes over slow links legitimately take minutes.
+const GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// `{workspace}/{repo-slug}` parsed from the `bitbucket.org` remote URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,8 +119,14 @@ pub fn repo_toplevel() -> Option<String> {
 
 /// Short (12-char) commit hash for HEAD.
 pub fn current_commit() -> Result<String> {
-    let full = git(&["rev-parse", "HEAD"])?;
+    let full = head_commit_full()?;
     Ok(full.chars().take(12).collect())
+}
+
+/// Full commit hash for HEAD. Works on a detached HEAD (CI checkouts).
+pub fn head_commit_full() -> Result<String> {
+    git(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+        .map_err(|_| BitbucketError::Git("HEAD does not point at a commit".into()))
 }
 
 /// Combined branch + commit info for the working directory.
@@ -129,7 +139,8 @@ pub fn head() -> Result<Head> {
 /// Parse a Bitbucket Cloud remote URL into a [`RepoIdentity`].
 ///
 /// Accepts HTTP(S) on bitbucket.org, SCP-style SSH, and ssh:// URLs.
-/// SSH also supports altssh.bitbucket.org and single-label host aliases.
+/// SSH also supports ssh.bitbucket.org (Bitbucket's dedicated Git-over-SSH
+/// host), altssh.bitbucket.org and single-label host aliases.
 /// Aliases are trusted local configuration; they are not resolved over the network.
 pub fn parse_remote_url(url: &str) -> Option<RepoIdentity> {
     let url = url.trim();
@@ -211,6 +222,11 @@ pub fn validate_repo_segment(kind: &str, value: &str) -> Result<()> {
     )))
 }
 
+/// Validate a workspace slug on its own (workspace-scoped commands).
+pub fn validate_workspace(workspace: &str) -> Result<()> {
+    validate_repo_segment("workspace", workspace)
+}
+
 /// Validate both halves of a repository identity.
 pub fn validate_repo_identity(repo: &RepoIdentity) -> Result<()> {
     validate_repo_segment("workspace", &repo.workspace)?;
@@ -219,6 +235,7 @@ pub fn validate_repo_identity(repo: &RepoIdentity) -> Result<()> {
 
 fn is_bitbucket_ssh_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("bitbucket.org")
+        || host.eq_ignore_ascii_case("ssh.bitbucket.org")
         || host.eq_ignore_ascii_case("altssh.bitbucket.org")
         // Support local aliases without mistaking unrelated DNS domains or IP
         // addresses for Bitbucket. Dotted aliases require explicit repo overrides.
@@ -251,54 +268,72 @@ pub fn detect_repo() -> Result<RepoIdentity> {
     ))
 }
 
-/// Fetch a branch from origin.
+/// Fetch a branch from origin. The fetched tip is left in `FETCH_HEAD`,
+/// whatever the remote's configured refspec.
 pub fn fetch_branch(branch: &str) -> Result<()> {
-    git_with_timeout(&["fetch", "origin", "--", branch], GIT_WRITE_TIMEOUT)?;
+    validate_branch_name(branch)?;
+    git_with_timeout(&["fetch", "origin", "--", branch], GIT_NETWORK_TIMEOUT)?;
     Ok(())
 }
 
 /// Fetch a branch from an explicit remote URL (used to check out PRs from
 /// forks, which do not live on `origin`).
 pub fn fetch_branch_from(remote: &str, branch: &str) -> Result<()> {
-    git_with_timeout(&["fetch", remote, "--", branch], GIT_WRITE_TIMEOUT)?;
+    validate_branch_name(branch)?;
+    git_with_timeout(&["fetch", remote, "--", branch], GIT_NETWORK_TIMEOUT)?;
     Ok(())
 }
 
-/// Check out `FETCH_HEAD` as `branch`, creating the branch if needed.
+/// Check out `FETCH_HEAD` (from the fetch that just ran) as local `branch`,
+/// creating the branch if needed. A new branch tracks `upstream` (e.g.
+/// `origin/feature`) when given and present.
 ///
 /// An existing local branch is fast-forwarded only; a diverged branch is an
 /// error rather than being reset, so local work is never discarded.
-pub fn checkout_fetched_branch(branch: &str) -> Result<()> {
-    let exists = git(&["rev-parse", "--verify", "--", branch]).is_ok();
-    if exists {
+pub fn checkout_fetched_branch(branch: &str, upstream: Option<&str>) -> Result<()> {
+    validate_branch_name(branch)?;
+    if local_branch_exists(branch) {
         git(&["switch", "--", branch])?;
-        git_with_timeout(&["merge", "--ff-only", "FETCH_HEAD"], GIT_WRITE_TIMEOUT)?;
+        git_with_timeout(&["merge", "--ff-only", "FETCH_HEAD"], GIT_WRITE_TIMEOUT).map_err(
+            |e| {
+                BitbucketError::Git(format!(
+                    "switched to existing branch {branch:?}, but it could not be \
+                     fast-forwarded to the pull request's tip (local commits?): {e}"
+                ))
+            },
+        )?;
     } else {
         git_with_timeout(
             &["switch", "-c", branch, "--", "FETCH_HEAD"],
             GIT_WRITE_TIMEOUT,
         )?;
+        if let Some(upstream) = upstream {
+            let tracking = format!("refs/remotes/{upstream}");
+            if ref_exists(&tracking) {
+                // Best effort: tracking only affects later push/pull defaults.
+                let _ = git(&[
+                    "branch",
+                    &format!("--set-upstream-to={upstream}"),
+                    "--",
+                    branch,
+                ]);
+            }
+        }
     }
     Ok(())
 }
 
-/// Whether a local branch exists.
-pub fn local_branch_exists(branch: &str) -> bool {
-    git(&["rev-parse", "--verify", "--", branch]).is_ok()
+/// Whether a fully-qualified ref (`refs/...`) exists. The `refs/` prefix
+/// keeps the argument from ever being read as an option or a revision
+/// expression, and avoids `rev-parse --verify -- <name>`, which treats the
+/// name as a path and always fails.
+fn ref_exists(full_ref: &str) -> bool {
+    full_ref.starts_with("refs/") && git(&["show-ref", "--verify", "--quiet", full_ref]).is_ok()
 }
 
-/// Checkout a local branch (creating it if it doesn't exist).
-pub fn checkout_branch(branch: &str) -> Result<()> {
-    // First check if branch exists locally (locale-independent)
-    // `--` stops option parsing so branch names like `--help` or `HEAD:foo` are safe.
-    let exists = git(&["rev-parse", "--verify", "--", branch]).is_ok();
-
-    if exists {
-        git(&["switch", "--", branch]).map(|_| ())
-    } else {
-        let remote_ref = format!("origin/{branch}");
-        git(&["switch", "-c", branch, "--", &remote_ref]).map(|_| ())
-    }
+/// Whether a local branch exists.
+pub fn local_branch_exists(branch: &str) -> bool {
+    validate_branch_name(branch).is_ok() && ref_exists(&format!("refs/heads/{branch}"))
 }
 
 /// Run git status --porcelain to see if working tree is dirty.
@@ -306,23 +341,29 @@ pub fn git_status_porcelain() -> Result<String> {
     git(&["status", "--porcelain"])
 }
 
-/// Check if working tree has any modifications, untracked files, etc.
+/// Whether tracked files are unmodified (staged or not). Untracked files are
+/// ignored: they never block a rebase unless they would be overwritten (git
+/// then refuses on its own), and bbr's own `.bbr/stack.toml` is untracked.
 pub fn is_working_tree_clean() -> Result<bool> {
-    let status = git_status_porcelain()?;
+    let status = git(&["status", "--porcelain", "--untracked-files=no"])?;
     Ok(status.is_empty())
 }
 
 /// Git push a branch to origin.
 pub fn push_branch(branch: &str) -> Result<()> {
-    git_with_timeout(&["push", "origin", "--", branch], GIT_WRITE_TIMEOUT)?;
+    // A refspec such as `+main` or `a:b` would force-push or push to a
+    // different ref; only literal branch names reach git.
+    validate_branch_name(branch)?;
+    git_with_timeout(&["push", "origin", "--", branch], GIT_NETWORK_TIMEOUT)?;
     Ok(())
 }
 
 /// Git push --force-with-lease to origin.
 pub fn push_force_with_lease(branch: &str) -> Result<()> {
+    validate_branch_name(branch)?;
     git_with_timeout(
         &["push", "--force-with-lease", "origin", "--", branch],
-        GIT_WRITE_TIMEOUT,
+        GIT_NETWORK_TIMEOUT,
     )?;
     Ok(())
 }
@@ -347,11 +388,23 @@ pub fn delete_branch_local_safe(branch: &str) -> Result<()> {
 }
 
 /// Validate a literal branch name without DWIM expansion (e.g. @{-1}).
+///
+/// A leading `+` passes `check-ref-format` but turns a push/fetch argument
+/// into a forced refspec, so it is rejected too.
 pub fn validate_branch_name(branch: &str) -> Result<()> {
-    if branch.is_empty() || branch.starts_with('-') || branch == "HEAD" {
-        return Err(BitbucketError::Git("invalid branch name".into()));
+    let invalid = || {
+        let shown: String = branch
+            .chars()
+            .flat_map(char::escape_default)
+            .take(80)
+            .collect();
+        BitbucketError::Usage(format!("invalid branch name \"{shown}\""))
+    };
+    if branch.is_empty() || branch.starts_with(['-', '+']) || branch == "HEAD" {
+        return Err(invalid());
     }
-    git(&["check-ref-format", &format!("refs/heads/{branch}")])?;
+    // check-ref-format reports a bad name only through its exit status.
+    git(&["check-ref-format", &format!("refs/heads/{branch}")]).map_err(|_| invalid())?;
     Ok(())
 }
 
@@ -373,11 +426,43 @@ pub async fn delete_local_branch_if_exists(branch: &str) -> Result<bool> {
     .map_err(|e| BitbucketError::Git(format!("branch cleanup task failed: {e}")))?
 }
 
+/// Outcome of [`delete_local_branch_if_merged`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalBranchCleanup {
+    Deleted,
+    Absent,
+    /// Kept: its commits are not contained in HEAD.
+    KeptUnmerged,
+}
+
+/// Delete a local branch only when HEAD already contains its commits; an
+/// unmerged branch is kept (never an error), so callers can finish remote
+/// cleanup without losing local work.
+pub async fn delete_local_branch_if_merged(branch: &str) -> Result<LocalBranchCleanup> {
+    let branch = branch.to_string();
+    tokio::task::spawn_blocking(move || {
+        validate_branch_name(&branch)?;
+        let reference = format!("refs/heads/{branch}");
+        let refs = git(&["for-each-ref", "--format=%(refname)", "--", &reference])?;
+        if !refs.lines().any(|line| line == reference) {
+            return Ok(LocalBranchCleanup::Absent);
+        }
+        if git(&["merge-base", "--is-ancestor", &reference, "HEAD"]).is_err() {
+            return Ok(LocalBranchCleanup::KeptUnmerged);
+        }
+        git(&["branch", "-d", "--", &branch])?;
+        Ok(LocalBranchCleanup::Deleted)
+    })
+    .await
+    .map_err(|e| BitbucketError::Git(format!("branch cleanup task failed: {e}")))?
+}
+
 /// Delete a remote branch on origin.
 pub fn delete_branch_remote(branch: &str) -> Result<()> {
+    validate_branch_name(branch)?;
     git_with_timeout(
         &["push", "origin", "--delete", "--", branch],
-        GIT_WRITE_TIMEOUT,
+        GIT_NETWORK_TIMEOUT,
     )?;
     Ok(())
 }
@@ -396,7 +481,12 @@ pub fn rebase_branch(branch: &str, onto: &str) -> Result<()> {
     let original = current_branch().ok();
     // switch to the target branch first, then rebase onto the parent
     git(&["switch", "--", branch])?;
-    if let Err(e) = git_with_timeout(&["rebase", "--", onto], GIT_WRITE_TIMEOUT) {
+    // `--fork-point` uses the parent's reflog, so after the parent was amended
+    // or rewritten only the child's own commits are replayed. Without it git
+    // replays the parent's *old* commits too, which conflict with their
+    // rewritten versions. With no usable reflog git falls back to the plain
+    // merge-base, i.e. the previous behavior.
+    if let Err(e) = git_with_timeout(&["rebase", "--fork-point", onto], GIT_WRITE_TIMEOUT) {
         // Never leave the repo mid-rebase: abort and go back to where we were.
         let _ = git(&["rebase", "--abort"]);
         return match original {
@@ -431,14 +521,6 @@ pub async fn fetch_branch_async(branch: &str) -> Result<()> {
         .map_err(|e| BitbucketError::Git(format!("spawn_blocking join error: {e}")))?
 }
 
-/// Async version of [`checkout_branch`] — runs on the blocking thread pool.
-pub async fn checkout_branch_async(branch: &str) -> Result<()> {
-    let branch = branch.to_string();
-    tokio::task::spawn_blocking(move || checkout_branch(&branch))
-        .await
-        .map_err(|e| BitbucketError::Git(format!("spawn_blocking join error: {e}")))?
-}
-
 /// Async version of [`fetch_branch_from`] — runs on the blocking thread pool.
 pub async fn fetch_branch_from_async(remote: String, branch: String) -> Result<()> {
     tokio::task::spawn_blocking(move || fetch_branch_from(&remote, &branch))
@@ -447,9 +529,8 @@ pub async fn fetch_branch_from_async(remote: String, branch: String) -> Result<(
 }
 
 /// Async version of [`checkout_fetched_branch`].
-pub async fn checkout_fetched_branch_async(branch: &str) -> Result<()> {
-    let branch = branch.to_string();
-    tokio::task::spawn_blocking(move || checkout_fetched_branch(&branch))
+pub async fn checkout_fetched_branch_async(branch: String, upstream: Option<String>) -> Result<()> {
+    tokio::task::spawn_blocking(move || checkout_fetched_branch(&branch, upstream.as_deref()))
         .await
         .map_err(|e| BitbucketError::Git(format!("spawn_blocking join error: {e}")))?
 }

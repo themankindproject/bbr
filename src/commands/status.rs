@@ -40,12 +40,11 @@ pub struct StatusOut {
     pub repo: RepoSummary,
     pub branch: String,
     pub commit: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Documented as `null` when the branch has no open PR, so always present.
     pub pr: Option<BranchPrSummary>,
     /// All open PRs for the current branch (includes `pr` when present).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_prs: Vec<BranchPrSummary>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Documented as `null` when absent.
     pub pipeline: Option<PipelineSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commit_statuses: Vec<BuildStatusSummary>,
@@ -131,12 +130,11 @@ pub struct OverviewOut {
     pub repo: RepoSummary,
     pub branch: String,
     pub commit: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Documented as `null` when the branch has no open PR, so always present.
     pub pr: Option<BranchPrSummary>,
     /// All open PRs for the current branch (includes `pr` when present).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_prs: Vec<BranchPrSummary>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Documented as `null` when absent.
     pub pipeline: Option<PipelineSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_prs: Vec<PrListEntry>,
@@ -337,52 +335,51 @@ pub async fn run_watch(g: &GlobalArgs, interval_secs: u64) -> Result<()> {
     // PR diffstat/conflict results are cached across ticks so the watch loop
     // doesn't burn 2 API calls per open PR every interval.
     let extras_cache: PrExtrasCache = std::sync::Mutex::new(std::collections::HashMap::new());
-    let is_tty = io::stdout().is_terminal();
+    // In-place redraw only for human output on a real TTY (not when piped,
+    // even if CLICOLOR_FORCE enables colors); JSON frames are appended.
+    let redraw = io::stdout().is_terminal() && !g.json;
+    let mut first_frame = true;
     loop {
         // Re-read branch/commit from git each tick so new commits and
         // branch switches show up without restarting the watch loop. A git
-        // failure is surfaced instead of silently keeping stale data.
-        crate::commands::refresh_head()?;
-        // Run status and capture output
-        let result = run_inner_with_cache(g, Some(&extras_cache)).await;
+        // failure (detached HEAD mid-rebase, a git timeout) is shown like any
+        // other per-tick error instead of ending the watch.
+        let result = match crate::commands::refresh_head() {
+            Ok(_) => run_inner_with_cache(g, Some(&extras_cache)).await,
+            Err(e) => Err(e),
+        };
         match result {
             Ok(out) => {
                 let human = render_human(&out);
-                // Clear screen only when writing to a real TTY (not when piped,
-                // even if CLICOLOR_FORCE enables colors). Erase-to-EOL per line
-                // rather than a full-screen clear to reduce flicker.
-                if is_tty {
-                    eprint!("\x1B[H");
-                } else {
-                    eprintln!("{}", theme.separator());
-                }
                 // now_local() can fail in multi-threaded processes (time crate
                 // soundness rule) — fall back to UTC rather than an empty stamp.
                 let stamp = time::OffsetDateTime::now_local()
                     .unwrap_or_else(|_| time::OffsetDateTime::now_utc())
                     .format(&time::format_description::well_known::Rfc2822)
                     .unwrap_or_default();
-                eprint!(
-                    "{} (refreshing every {interval_secs}s — Ctrl+C to stop)  {}\n\n",
+                let header = format!(
+                    "{} (refreshing every {interval_secs}s — Ctrl+C to stop)  {}",
                     theme.bold("bbr status --watch"),
                     theme.dim(&stamp)
                 );
-                let fmt = make_formatter(g);
-                fmt.print(&out, &human)?;
-                if is_tty {
+                if redraw {
                     // Stable footer under the content: refresh cadence + quota.
-                    eprintln!(
-                        "\n{}",
-                        theme.dim(&render_watch_footer(
-                            interval_secs,
-                            out.rate_limit_remaining
-                        ))
-                    );
+                    let footer_text = render_watch_footer(interval_secs, out.rate_limit_remaining);
+                    let footer = theme.dim(&footer_text).to_string();
+                    let body = crate::output::sanitize_human_output(&human);
+                    print!("{}", watch_frame(first_frame, &header, &body, &footer));
+                    io::Write::flush(&mut io::stdout()).ok();
+                    first_frame = false;
+                } else {
+                    eprintln!("{}", theme.separator());
+                    eprint!("{header}\n\n");
+                    make_formatter(g).print(&out, &human)?;
                 }
             }
             Err(e) => {
-                if io::stdout().is_terminal() {
+                if redraw {
                     eprint!("\x1B[2J\x1B[H");
+                    first_frame = false;
                 }
                 eprintln!("{}", display_error(&e));
                 if matches!(
@@ -399,6 +396,25 @@ pub async fn run_watch(g: &GlobalArgs, interval_secs: u64) -> Result<()> {
         // watch loops already clamp; keep the behavior consistent.
         tokio::time::sleep(std::time::Duration::from_secs(interval_secs.max(1))).await;
     }
+}
+
+/// One in-place `status --watch` frame. The first frame clears the screen;
+/// later frames home the cursor and overwrite, erasing to end of line on
+/// every line (`ESC[K`) and below the frame (`ESC[J`), so shorter lines or
+/// a shorter frame leave no stale text behind.
+fn watch_frame(first: bool, header: &str, body: &str, footer: &str) -> String {
+    let mut frame = String::from(if first { "\x1B[2J\x1B[H" } else { "\x1B[H" });
+    let lines = std::iter::once(header)
+        .chain(std::iter::once(""))
+        .chain(body.trim_end_matches('\n').lines())
+        .chain(std::iter::once(""))
+        .chain(std::iter::once(footer));
+    for line in lines {
+        frame.push_str(line);
+        frame.push_str("\x1B[K\n");
+    }
+    frame.push_str("\x1B[J");
+    frame
 }
 
 pub async fn run(g: &GlobalArgs) -> Result<()> {
@@ -1097,6 +1113,43 @@ fn render_overview_human(out: &OverviewOut) -> String {
 mod tests {
     use super::*;
     use crate::api::pr::Participant;
+
+    #[test]
+    fn watch_frames_erase_stale_text() {
+        let first = watch_frame(true, "head", "a\nbb\n", "foot");
+        assert!(
+            first.starts_with("\x1B[2J\x1B[H"),
+            "first frame clears the screen"
+        );
+        let next = watch_frame(false, "head", "a\nbb\n", "foot");
+        assert!(next.starts_with("\x1B[H") && !next.contains("\x1B[2J"));
+        // Every line erases its tail and the frame erases everything below.
+        assert_eq!(next.matches("\x1B[K\n").count(), 6);
+        assert!(next.ends_with("\x1B[J"));
+    }
+
+    #[test]
+    fn status_json_keeps_documented_null_fields() {
+        let out = StatusOut {
+            repo: RepoSummary {
+                workspace: "ws".into(),
+                slug: "repo".into(),
+                full_name: "ws/repo".into(),
+            },
+            branch: "feat".into(),
+            commit: "abc".into(),
+            pr: None,
+            open_prs: vec![],
+            pipeline: None,
+            commit_statuses: vec![],
+            suggested_commands: vec![],
+            rate_limit_remaining: None,
+        };
+        let json = serde_json::to_value(&out).unwrap();
+        assert!(json["pr"].is_null() && json.get("pr").is_some());
+        assert!(json["pipeline"].is_null() && json.get("pipeline").is_some());
+        assert_eq!(json["open_prs"], serde_json::json!([]));
+    }
 
     #[test]
     fn renders_sections_and_separators() {

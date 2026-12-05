@@ -102,7 +102,11 @@ pub enum BitbucketError {
     /// A 5xx server error, carrying the HTTP status so retry logic can
     /// branch on the code structurally instead of string-matching message
     /// text (which breaks silently if error formatting ever changes).
-    #[error("HTTP {status}: server error")]
+    ///
+    /// Displays the inner message (status, the server's own text, request
+    /// path): that is the only copy of the details, and `report` /
+    /// `report_json` print the Display text, never the `source` chain.
+    #[error("{source}")]
     Server {
         status: reqwest::StatusCode,
         #[source]
@@ -173,6 +177,13 @@ fn hints(e: &BitbucketError) -> Vec<String> {
         }
         BitbucketError::RateLimit(_) => {
             out.push("wait a few minutes or lower your request frequency.".into());
+        }
+        BitbucketError::NotFound(msg) if msg.starts_with("HTTP 410") => {
+            out.push(
+                "this endpoint no longer exists on Bitbucket Cloud; check the Bitbucket Cloud \
+                 REST API changelog for its replacement."
+                    .into(),
+            );
         }
         BitbucketError::NotFound(_) => {
             out.push("double-check the ID / name, or the workspace and repo slug.".into());
@@ -251,13 +262,18 @@ fn hints(e: &BitbucketError) -> Vec<String> {
 
 /// Render a `BitbucketError` for a human, as a single block of `stderr` text
 /// (no trailing newline). Honors the active [`Theme`] for color / unicode.
+///
+/// Error text routinely embeds remote data (API error messages and bodies,
+/// branch and PR names), so the whole block is passed through the terminal
+/// sanitizer: an OSC 52 clipboard write or a screen clear in a server reply
+/// must not reach the terminal. The theme's own SGR colors survive.
 pub fn display_error(e: &BitbucketError) -> String {
     let theme = Theme::current();
     let mut s = format!("bbr: {}", theme.error(&e.to_string()));
     for h in hints(e) {
         s.push_str(&format!("\n  {} {h}", theme.dim("hint:")));
     }
-    s
+    crate::output::sanitize_human_output(&s).into_owned()
 }
 
 /// Print a human-readable error to stderr and return the mapped exit code.
@@ -403,6 +419,52 @@ mod tests {
             environment: Some("prod".into()),
         })
         .is_empty());
+    }
+
+    #[test]
+    fn server_error_display_carries_the_inner_message() {
+        let e = BitbucketError::Server {
+            status: reqwest::StatusCode::BAD_GATEWAY,
+            source: Box::new(BitbucketError::Other(
+                "HTTP 502 Bad Gateway: upstream down [/repositories/ws/r]".into(),
+            )),
+        };
+        let shown = e.to_string();
+        assert!(shown.contains("502"), "{shown}");
+        assert!(shown.contains("upstream down"), "{shown}");
+        assert!(shown.contains("/repositories/ws/r"), "{shown}");
+        assert!(display_error(&e).contains("upstream down"));
+    }
+
+    #[test]
+    fn display_error_neutralizes_terminal_escapes_in_remote_text() {
+        let e =
+            BitbucketError::Other("denied \x1b]52;c;aGFja2Vk\x07 \x1b[2Jdone \x1b[>4;2m".into());
+        let s = display_error(&e);
+        assert!(s.contains("denied"), "{s:?}");
+        assert!(s.contains("done"), "{s:?}");
+        assert!(!s.contains("\x1b]"), "OSC survived: {s:?}");
+        assert!(!s.contains("\x1b[2J"), "screen clear survived: {s:?}");
+        assert!(!s.contains("\x1b[>"), "private CSI survived: {s:?}");
+        assert!(!s.contains('\x07'), "BEL survived: {s:?}");
+    }
+
+    #[test]
+    fn json_error_escapes_control_characters() {
+        // `report_json` serializes with serde_json, which escapes control
+        // bytes, so no raw escape byte can reach the terminal from the JSON sink.
+        let e = BitbucketError::Other("x\x1b]52;c;aGk=\x07y".into());
+        let body = serde_json::json!({ "error": { "message": e.to_string() } });
+        let text = serde_json::to_string_pretty(&body).unwrap();
+        assert!(!text.contains('\x1b') && !text.contains('\x07'), "{text:?}");
+    }
+
+    #[test]
+    fn gone_has_its_own_hint() {
+        let e =
+            BitbucketError::NotFound("HTTP 410 Gone: removed [/repositories/ws/r/issues]".into());
+        let shown = hints(&e).join(" ");
+        assert!(shown.contains("no longer exists"), "{shown}");
     }
 
     #[test]

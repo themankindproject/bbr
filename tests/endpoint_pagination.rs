@@ -16,10 +16,11 @@ fn client(server: &MockServer) -> BitbucketClient {
     .unwrap()
 }
 
+/// Largest page size the paginated list endpoints request.
+const PAGE_CAP: u32 = 100;
+
 #[derive(Clone, Copy, Debug)]
 enum Endpoint {
-    Issues,
-    Comments,
     Source,
     Variables,
     Schedules,
@@ -30,8 +31,6 @@ enum Endpoint {
 impl Endpoint {
     fn path(self) -> &'static str {
         match self {
-            Self::Issues => "/repositories/ws/repo/issues",
-            Self::Comments => "/repositories/ws/repo/issues/1/comments",
             Self::Source => "/repositories/ws/repo/src/main/",
             Self::Variables => "/repositories/ws/repo/pipelines_config/variables/",
             Self::Schedules => "/repositories/ws/repo/pipelines_config/schedules/",
@@ -43,24 +42,11 @@ impl Endpoint {
             }
         }
     }
-    fn cap(self) -> u32 {
-        match self {
-            Self::Issues | Self::Comments => 50,
-            _ => 100,
-        }
-    }
     fn limited(self) -> bool {
-        matches!(self, Self::Issues | Self::Comments | Self::Executions)
+        matches!(self, Self::Executions)
     }
     async fn list(self, c: &BitbucketClient, limit: u32) -> bbr::Result<Value> {
         Ok(match self {
-            Self::Issues => serde_json::to_value(
-                c.list_issues("ws", "repo", limit, Some("open"), None, None, None, None)
-                    .await?,
-            )?,
-            Self::Comments => {
-                serde_json::to_value(c.list_issue_comments("ws", "repo", 1, limit).await?)?
-            }
             Self::Source => serde_json::to_value(c.list_src("ws", "repo", "main", "").await?)?,
             Self::Variables => {
                 serde_json::to_value(c.list_pipeline_variables("ws", "repo").await?)?
@@ -88,17 +74,14 @@ async fn assert_pages(endpoint: Endpoint) {
         // All endpoint DTOs accept this fixture; IDs make lost/reordered rows visible.
         let item = |i: u32| json!({"id": i, "uuid": format!("item-{i}"), "path": format!("file-{i}"), "key": format!("KEY_{i}")});
         let page_size = if endpoint.limited() {
-            limit.min(endpoint.cap())
+            limit.min(PAGE_CAP)
         } else {
-            endpoint.cap()
+            PAGE_CAP
         };
-        let mut first = Mock::given(method("GET"))
+        Mock::given(method("GET"))
             .and(path(endpoint.path()))
-            .and(query_param("pagelen", page_size.to_string()));
-        if matches!(endpoint, Endpoint::Issues) {
-            first = first.and(query_param("q", "state=\"open\""));
-        }
-        first.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            .and(query_param("pagelen", page_size.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "values": [item(1), item(2)], "next": format!("{}/continuation?cursor=opaque", server.uri())
         }))).expect(1).mount(&server).await;
         Mock::given(method("GET"))
@@ -119,12 +102,10 @@ async fn assert_pages(endpoint: Endpoint) {
             "{endpoint:?}: limit {limit} ignored"
         );
         let field = match endpoint {
-            Endpoint::Issues | Endpoint::Comments => "id",
             Endpoint::Source => "path",
             _ => "uuid",
         };
         let expected = match field {
-            "id" => json!(limit),
             "path" => json!(format!("file-{limit}")),
             _ => json!(format!("item-{limit}")),
         };
@@ -132,14 +113,6 @@ async fn assert_pages(endpoint: Endpoint) {
     }
 }
 
-#[tokio::test]
-async fn issues_follow_next_and_honor_limits() {
-    assert_pages(Endpoint::Issues).await;
-}
-#[tokio::test]
-async fn issue_comments_follow_next_and_honor_limits() {
-    assert_pages(Endpoint::Comments).await;
-}
 #[tokio::test]
 async fn source_directory_includes_later_pages() {
     assert_pages(Endpoint::Source).await;
@@ -165,7 +138,7 @@ async fn environment_variables_include_later_pages() {
 async fn zero_limit_lists_make_no_requests() {
     let server = MockServer::start().await;
     let c = client(&server);
-    for endpoint in [Endpoint::Issues, Endpoint::Comments, Endpoint::Executions] {
+    for endpoint in [Endpoint::Executions] {
         assert!(endpoint
             .list(&c, 0)
             .await
@@ -200,7 +173,7 @@ async fn workspace_list_caps_page_size_but_returns_requested_items() {
         let home = tempfile::tempdir().unwrap();
         let item = |i| json!({"workspace": {"slug": format!("ws-{i}"), "uuid": format!("id-{i}")}});
         Mock::given(path("/user/workspaces")).and(query_param("pagelen", limit.min(100).to_string()))
-            .and(query_param("q", "permission=\"admin\""))
+            .and(query_param("administrator", "true"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "values": [item(1), item(2)], "next": format!("{}/next?cursor=workspaces", server.uri())
             }))).expect(1).mount(&server).await;

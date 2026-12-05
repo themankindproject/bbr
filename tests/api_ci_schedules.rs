@@ -27,7 +27,7 @@ async fn list_schedules_returns_all() {
                     "type": "pipeline_schedule",
                     "uuid": "{sched-1}",
                     "enabled": true,
-                    "cron_pattern": "0 2 * * *",
+                    "cron_pattern": "0 0 2 * * ? *",
                     "target": {
                         "type": "pipeline_ref_target",
                         "ref_name": "main",
@@ -41,7 +41,7 @@ async fn list_schedules_returns_all() {
                     "type": "pipeline_schedule",
                     "uuid": "{sched-2}",
                     "enabled": false,
-                    "cron_pattern": "0 4 * * 1",
+                    "cron_pattern": "0 0 4 ? * MON *",
                     "target": {
                         "type": "pipeline_ref_target",
                         "ref_name": "develop",
@@ -61,7 +61,7 @@ async fn list_schedules_returns_all() {
     assert_eq!(schedules.len(), 2);
     assert_eq!(schedules[0].uuid, "{sched-1}");
     assert!(schedules[0].enabled);
-    assert_eq!(schedules[0].cron_pattern, "0 2 * * *");
+    assert_eq!(schedules[0].cron_pattern, "0 0 2 * * ? *");
     assert_eq!(
         schedules[0].target.as_ref().unwrap().ref_name.as_deref(),
         Some("main")
@@ -83,13 +83,13 @@ async fn create_schedule_posts_correctly() {
                 "selector": { "type": "custom", "pattern": "Deploy to prod" }
             },
             "enabled": false,
-            "cron_pattern": "0 3 * * *"
+            "cron_pattern": "0 0 3 * * ? *"
         })))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
             "type": "pipeline_schedule",
             "uuid": "{new-sched}",
             "enabled": true,
-            "cron_pattern": "0 3 * * *",
+            "cron_pattern": "0 0 3 * * ? *",
             "target": {
                 "type": "pipeline_ref_target",
                 "ref_name": "main",
@@ -107,7 +107,7 @@ async fn create_schedule_posts_correctly() {
         .create_schedule(
             "ws",
             "repo",
-            "0 3 * * *",
+            "0 0 3 * * ? *",
             "main",
             Some("Deploy to prod"),
             false,
@@ -116,7 +116,38 @@ async fn create_schedule_posts_correctly() {
         .unwrap();
     assert_eq!(schedule.uuid, "{new-sched}");
     assert!(schedule.enabled);
-    assert_eq!(schedule.cron_pattern, "0 3 * * *");
+    assert_eq!(schedule.cron_pattern, "0 0 3 * * ? *");
+}
+
+/// Without `--pipeline` the selector names the branch's own pipeline
+/// definition: `pattern` is "the name of the matching pipeline definition",
+/// so a bare `{type: branches}` named nothing.
+#[tokio::test]
+async fn create_schedule_without_a_pipeline_name_selects_the_branch_definition() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/repositories/ws/repo/pipelines_config/schedules/"))
+        .and(body_json(json!({
+            "target": {
+                "ref_name": "release",
+                "ref_type": "branch",
+                "selector": { "type": "branches", "pattern": "release" }
+            },
+            "enabled": true,
+            "cron_pattern": "0 0 12 * * ? *"
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "uuid": "{s}", "enabled": true, "cron_pattern": "0 0 12 * * ? *"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let c = client(&server.uri()).await;
+    c.create_schedule("ws", "repo", "0 0 12 * * ? *", "release", None, true)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -131,7 +162,7 @@ async fn get_schedule_fetches_by_uuid() {
             "type": "pipeline_schedule",
             "uuid": "{sched-1}",
             "enabled": true,
-            "cron_pattern": "0 2 * * *",
+            "cron_pattern": "0 0 2 * * ? *",
             "target": {
                 "type": "pipeline_ref_target",
                 "ref_name": "main",
@@ -153,15 +184,17 @@ async fn get_schedule_fetches_by_uuid() {
 async fn update_schedule_sends_put() {
     let server = MockServer::start().await;
 
+    // The PUT body only has `enabled`: a cron_pattern would be ignored.
     Mock::given(method("PUT"))
         .and(path(
             "/repositories/ws/repo/pipelines_config/schedules/%7Bsched-1%7D",
         ))
+        .and(body_json(json!({ "enabled": false })))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "type": "pipeline_schedule",
             "uuid": "{sched-1}",
             "enabled": false,
-            "cron_pattern": "0 5 * * *",
+            "cron_pattern": "0 0 5 * * ? *",
             "target": {
                 "type": "pipeline_ref_target",
                 "ref_name": "main",
@@ -175,18 +208,12 @@ async fn update_schedule_sends_put() {
 
     let c = client(&server.uri()).await;
     let schedule = c
-        .update_schedule(
-            "ws",
-            "repo",
-            "%7Bsched-1%7D",
-            Some("0 5 * * *"),
-            Some(false),
-        )
+        .update_schedule("ws", "repo", "%7Bsched-1%7D", false)
         .await
         .unwrap();
     assert_eq!(schedule.uuid, "{sched-1}");
     assert!(!schedule.enabled);
-    assert_eq!(schedule.cron_pattern, "0 5 * * *");
+    assert_eq!(schedule.cron_pattern, "0 0 5 * * ? *");
 }
 
 #[tokio::test]

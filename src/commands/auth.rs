@@ -93,7 +93,7 @@ pub fn setup(
         (Some(u), Some(t)) => (u.trim().to_string(), t.trim().to_string()),
         (None, None) => {
             if g.json
-                || std::env::var_os("BBR_NO_INTERACTIVE").is_some()
+                || crate::commands::no_interactive()
                 || !io::stdin().is_terminal()
                 || !io::stderr().is_terminal()
             {

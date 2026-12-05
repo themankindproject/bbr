@@ -7,6 +7,14 @@ use crate::commands::make_formatter;
 use crate::config;
 use crate::error::{BitbucketError, Result};
 
+/// `bbr config path --json`: only the two file locations, which is all that
+/// command knows.
+#[derive(Debug, Serialize)]
+pub struct ConfigPathsOut {
+    pub config_path: Option<String>,
+    pub credentials_path: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ConfigOut {
     pub config_path: Option<String>,
@@ -19,12 +27,9 @@ pub struct ConfigOut {
 pub fn run_path(g: &GlobalArgs) -> Result<()> {
     let cfg_path = config::config_path();
     let creds_path = config::credentials_path();
-    let out = ConfigOut {
+    let out = ConfigPathsOut {
         config_path: cfg_path.as_ref().map(|p| p.display().to_string()),
         credentials_path: creds_path.as_ref().map(|p| p.display().to_string()),
-        workspace: None,
-        username: None,
-        has_token: false,
     };
     let human = format!(
         "config:      {}\ncredentials: {}",
@@ -42,7 +47,12 @@ pub fn run_show(g: &GlobalArgs) -> Result<()> {
     let out = ConfigOut {
         config_path: cfg_path.as_ref().map(|p| p.display().to_string()),
         credentials_path: creds_path.as_ref().map(|p| p.display().to_string()),
-        username: creds.as_ref().map(|c| c.default.username.clone()),
+        // A credentials file written by `config set workspace` has no login yet.
+        username: creds
+            .as_ref()
+            .map(|c| c.default.username.trim())
+            .filter(|u| !u.is_empty())
+            .map(str::to_string),
         workspace: creds.as_ref().and_then(|c| c.default.workspace.clone()),
         has_token: creds.as_ref().and_then(|c| c.default.secret()).is_some(),
     };
@@ -91,7 +101,7 @@ pub fn run_set(g: &GlobalArgs, key: &str, value: &str) -> Result<()> {
             } else {
                 const VALID: &[&str] = &["dark", "light", "auto"];
                 if !VALID.contains(&value) {
-                    return Err(BitbucketError::Other(format!(
+                    return Err(BitbucketError::Usage(format!(
                         "invalid theme '{value}' (valid: {}, or empty to reset)",
                         VALID.join(", ")
                     )));
@@ -111,7 +121,7 @@ pub fn run_set(g: &GlobalArgs, key: &str, value: &str) -> Result<()> {
             let out = serde_json::json!({ "key": key, "value": value, "path": path.display().to_string() });
             make_formatter(g).print(&out, &human)
         }
-        _ => Err(BitbucketError::Other(format!(
+        _ => Err(BitbucketError::Usage(format!(
             "unknown config key: {key} (valid: workspace, ui.theme)"
         ))),
     }

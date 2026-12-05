@@ -146,10 +146,19 @@ async fn open_url(url: &str) -> Result<bool> {
                 return Ok(false);
             }
         };
-        Ok(status.success())
+        Ok(opener_succeeded(status.success(), cfg!(windows)))
     })
     .await
     .map_err(|e| BitbucketError::Other(format!("open_url task panicked: {e}")))?
+}
+
+/// Whether a launched opener counts as having opened the URL.
+///
+/// `explorer.exe` conventionally exits with status 1 even when it opened the
+/// URL, so where `trust_spawn` is set (Windows) a successful spawn is enough.
+/// Elsewhere (`xdg-open`, `open`) the exit status is meaningful.
+fn opener_succeeded(exit_ok: bool, trust_spawn: bool) -> bool {
+    trust_spawn || exit_ok
 }
 
 #[cfg(target_os = "macos")]
@@ -165,7 +174,8 @@ fn opener_command(url: &str) -> std::process::Command {
 /// `cmd /C start "" <url>` is a command-injection sink: `cmd.exe` re-parses
 /// the argument, so `&`, `|`, `^` and `"` in an attacker-supplied
 /// `links.html.href` execute commands. `explorer.exe` receives the URL as a
-/// single opaque argument and does not run a command interpreter.
+/// single opaque argument and does not run a command interpreter. Its exit
+/// status is not meaningful (see [`opener_succeeded`]).
 #[cfg(target_os = "windows")]
 fn opener_command(url: &str) -> std::process::Command {
     let mut cmd = std::process::Command::new("explorer");
@@ -236,6 +246,16 @@ mod tests {
             let prog = cmd.get_program().to_str().unwrap().to_string();
             assert!(prog.contains("xdg-open"), "expected xdg-open, got {prog}");
         }
+    }
+
+    #[test]
+    fn explorer_exit_status_one_still_counts_as_opened_on_windows() {
+        // Windows: spawn succeeded, exit code 1 is normal for explorer.exe.
+        assert!(opener_succeeded(false, true));
+        assert!(opener_succeeded(true, true));
+        // Elsewhere the exit status decides.
+        assert!(opener_succeeded(true, false));
+        assert!(!opener_succeeded(false, false));
     }
 
     #[test]

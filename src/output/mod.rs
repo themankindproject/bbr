@@ -112,17 +112,24 @@ pub fn sanitize_human_output(s: &str) -> std::borrow::Cow<'_, str> {
     while let Some(ch) = chars.next() {
         match ch {
             '\x1b' => match chars.peek().copied() {
-                // CSI: keep only well-formed SGR (`ESC [ <digits ; :> m`); drop
-                // screen/cursor manipulation. Parameter bytes are restricted to
-                // ECMA-48's 0x30-0x3F range so a control character or C1
-                // introducer can never ride along inside a "kept" sequence.
+                // CSI: keep only well-formed SGR — `ESC [` then digits, `;` or
+                // `:` only, then `m` — and drop everything else (screen and
+                // cursor control, and the private-parameter forms `ESC [ > 4;2 m`
+                // / `ESC [ ? 1 m` whose parameter bytes `< = > ?` make them
+                // something other than "select graphic rendition", e.g. xterm's
+                // modifyOtherKeys). The whole sequence is consumed either way, so
+                // a control character or C1 introducer can never ride along inside
+                // a "kept" sequence.
                 Some('[') => {
                     chars.next();
                     let mut params = String::new();
                     let mut sgr_candidate = true;
                     while let Some(&c) = chars.peek() {
                         match c {
-                            '\x30'..='\x3f' => params.push(c),
+                            '0'..='9' | ';' | ':' => params.push(c),
+                            // Remaining ECMA-48 parameter bytes (`< = > ?`):
+                            // valid CSI, but a private-use sequence, never SGR.
+                            '\x3c'..='\x3f' => sgr_candidate = false,
                             // Intermediate bytes: valid CSI, but never SGR.
                             '\x20'..='\x2f' => sgr_candidate = false,
                             '\x40'..='\x7e' => {
@@ -322,8 +329,17 @@ pub fn print_diff(s: &str) -> Result<()> {
         } else {
             "--paging=always"
         };
+        // bat's own default is to colour only a terminal, but it is told
+        // explicitly: `--color=always` for a coloured theme, and `never` for
+        // `--no-color` / `NO_COLOR` / `--color never` (it used to always
+        // force colour on).
+        let color = if crate::output::theme::Theme::current().colors_enabled() {
+            "--color=always"
+        } else {
+            "--color=never"
+        };
         match Command::new("bat")
-            .args(["--language=diff", paging, "--color=always"])
+            .args(["--language=diff", paging, color])
             .stdin(Stdio::piped())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
@@ -386,20 +402,9 @@ where
     }
 
     let pager_env = std::env::var("PAGER").unwrap_or_else(|_| "less".to_string());
-    let mut cmd = if pager_env == "less" {
-        let mut c = Command::new("less");
-        c.args(["-F", "-R", "-X"]);
-        c
-    } else {
-        let parts = split_pager_args(&pager_env);
-        if let Some((bin, args)) = parts.split_first() {
-            let mut c = Command::new(bin);
-            c.args(args);
-            c
-        } else {
-            let mut out = io::stdout().lock();
-            return write_sanitized(&mut out, write_fn);
-        }
+    let Some(mut cmd) = pager_command(&pager_env, std::env::var_os("LESS").is_some()) else {
+        let mut out = io::stdout().lock();
+        return write_sanitized(&mut out, write_fn);
     };
 
     cmd.stdin(Stdio::piped());
@@ -416,6 +421,31 @@ where
         let mut out = io::stdout().lock();
         write_sanitized(&mut out, write_fn)
     }
+}
+
+/// Build the pager process for a `$PAGER` value (`None` for an empty one).
+///
+/// A bare `less` is started with `-F -R -X`. Any other pager (`less -S`, a
+/// wrapper script, `most`) is run as given, and `less` itself only renders
+/// ANSI colors when told to with `-R` — so, like git, `LESS=FRX` is supplied
+/// when the user has no `LESS` of their own. A pager that is not `less`
+/// ignores it.
+fn pager_command(pager_env: &str, less_env_set: bool) -> Option<Command> {
+    let mut cmd = if pager_env == "less" {
+        let mut c = Command::new("less");
+        c.args(["-F", "-R", "-X"]);
+        c
+    } else {
+        let parts = split_pager_args(pager_env);
+        let (bin, args) = parts.split_first()?;
+        let mut c = Command::new(bin);
+        c.args(args);
+        c
+    };
+    if !less_env_set {
+        cmd.env("LESS", "FRX");
+    }
+    Some(cmd)
 }
 
 /// A pager quitting early (`q` in less) closes its stdin mid-write; the
@@ -477,6 +507,37 @@ mod tests {
     fn test_print_paginated_falls_back_when_not_terminal() {
         let res = print_paginated("hello test");
         assert!(res.is_ok());
+    }
+
+    fn env_of(cmd: &Command, key: &str) -> Option<String> {
+        cmd.get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new(key))
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn custom_pagers_get_less_flags_that_render_ansi() {
+        // PAGER="less -S" (or any wrapper that ends up in less) used to get no
+        // -R, so colors showed up as literal ESC[...m text.
+        let cmd = pager_command("less -S", false).unwrap();
+        assert_eq!(cmd.get_program(), "less");
+        assert_eq!(env_of(&cmd, "LESS").as_deref(), Some("FRX"));
+        let cmd = pager_command("my-pager", false).unwrap();
+        assert_eq!(env_of(&cmd, "LESS").as_deref(), Some("FRX"));
+    }
+
+    #[test]
+    fn a_users_own_less_variable_is_left_alone() {
+        let cmd = pager_command("less -S", true).unwrap();
+        assert_eq!(env_of(&cmd, "LESS"), None);
+    }
+
+    #[test]
+    fn bare_less_keeps_its_explicit_flags() {
+        let cmd = pager_command("less", true).unwrap();
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["-F", "-R", "-X"]);
+        assert!(pager_command("   ", false).is_none());
     }
 
     #[test]
@@ -554,6 +615,30 @@ mod tests {
         assert_eq!(sanitize_human_output("a\x1b[1 mb"), "ab");
         // Well-formed SGR with colon sub-parameters survives.
         assert_eq!(sanitize_human_output("\x1b[38:5:196mX"), "\x1b[38:5:196mX");
+    }
+
+    #[test]
+    fn sanitize_drops_private_parameter_csi_sequences() {
+        // xterm modifyOtherKeys / private SGR-lookalikes end in `m` but carry
+        // `< = > ?` parameter bytes, so they are not plain SGR.
+        for hostile in [
+            "a\x1b[>4;2mb",
+            "a\x1b[?1mb",
+            "a\x1b[=5mb",
+            "a\x1b[<0mb",
+            "a\x1b[1;>2mb",
+        ] {
+            assert_eq!(sanitize_human_output(hostile), "ab", "{hostile:?}");
+        }
+        // Plain SGR, including 24-bit color with colons or semicolons, stays.
+        for ok in [
+            "\x1b[0m",
+            "\x1b[1;31m",
+            "\x1b[38;2;1;2;3m",
+            "\x1b[48:5:196m",
+        ] {
+            assert_eq!(sanitize_human_output(ok), ok);
+        }
     }
 
     #[test]

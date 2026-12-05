@@ -275,7 +275,9 @@ pub async fn view(
         spinner.set_message("Fetching diff...");
         let diff_body = client.pr_diff(&repo.workspace, &repo.slug, pr.id).await?;
         spinner.finish();
-        Some(crate::diff::parser::parse(&diff_body))
+        Some(crate::diff::parser::parse(&String::from_utf8_lossy(
+            &diff_body,
+        )))
     } else {
         None
     };
@@ -975,6 +977,17 @@ pub async fn merge(
     let out = PrViewOut::from(&pr);
 
     let fmt = make_formatter(g);
+    if !pr.state.eq_ignore_ascii_case("MERGED") {
+        // 202 Accepted: a merge queue (or a slow merge) owns it now.
+        return fmt.print(
+            &out,
+            &format!(
+                "Merge of PR #{id} was accepted but has not completed yet (state: {}); \
+                 it may be queued. Check with: bbr pr view {id}",
+                pr.state
+            ),
+        );
+    }
     let human = format!("Merged PR #{}", id);
     if !g.json {
         fmt.print(&out, &format!("{human}\nNext: bbr status"))
@@ -1000,29 +1013,59 @@ pub async fn checkout(g: &GlobalArgs, id: u64) -> Result<()> {
         .ok_or_else(|| BitbucketError::Other("PR has no source branch".into()))?;
 
     // Fork PRs must be fetched from the source repository; `origin` only has
-    // a same-named branch by coincidence.
-    let source_repo = pr.source.repository.as_ref().map(|r| r.full_name.as_str());
+    // a same-named branch by coincidence. A missing source repository (a
+    // deleted fork) must not fall back to whatever `origin` has by that name.
+    let source_repo = pr
+        .source
+        .repository
+        .as_ref()
+        .map(|r| r.full_name.trim())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            BitbucketError::NotFound(format!(
+                "PR #{id}'s source repository is unavailable (was the fork deleted?); \
+                 its branch cannot be fetched"
+            ))
+        })?;
     let current_repo = format!("{}/{}", repo.workspace, repo.slug);
-    let fork = fork_remote_url(source_repo, &current_repo);
+    let fork = fork_remote_url(Some(source_repo), &current_repo);
 
     let spinner = SpinnerGuard::new(make_spinner(g.json, g.quiet));
     spinner.set_message(format!("Fetching '{branch}'..."));
-    if let Some(remote) = fork {
+    let local_branch = if let Some(remote) = fork {
         git::fetch_branch_from_async(remote, branch.clone()).await?;
-        spinner.set_message(format!("Checking out '{branch}' from the fork..."));
-        git::checkout_fetched_branch_async(&branch).await?;
+        // A fork's branch name says nothing about the user's own branches: a
+        // fork PR from `main` must never fast-forward the local `main`.
+        let local = fork_local_branch(id);
+        spinner.set_message(format!(
+            "Checking out '{branch}' from the fork as '{local}'..."
+        ));
+        git::checkout_fetched_branch_async(local.clone(), None).await?;
+        local
     } else {
         git::fetch_branch_async(&branch).await?;
         spinner.set_message(format!("Checking out '{branch}'..."));
-        git::checkout_branch_async(&branch).await?;
-    }
+        git::checkout_fetched_branch_async(branch.clone(), Some(format!("origin/{branch}")))
+            .await?;
+        branch.clone()
+    };
     spinner.finish();
 
     let fmt = make_formatter(g);
+    let human = if local_branch == branch {
+        format!("Checked out PR #{id}: {branch}")
+    } else {
+        format!("Checked out PR #{id} (fork branch {branch}) as {local_branch}")
+    };
     fmt.print(
-        &serde_json::json!({ "id": id, "branch": branch }),
-        &format!("Checked out PR #{}: {}", id, branch),
+        &serde_json::json!({ "id": id, "branch": local_branch, "source_branch": branch }),
+        &human,
     )
+}
+
+/// Local branch name for a pull request from a fork.
+fn fork_local_branch(id: u64) -> String {
+    format!("pr-{id}")
 }
 
 pub async fn update(
@@ -1096,34 +1139,37 @@ pub async fn diff(
             "--raw cannot be combined with --json; omit one".into(),
         ));
     }
+    // Reject unsupported pathspec magic (e.g. `:(top)`) before any network call.
+    crate::diff::pathspec::validate(paths)?;
+    let selectors = crate::diff::parse_file_selectors(file_selectors)?;
     let repo = resolve_repo(g)?;
     let client = client(g)?;
     let id = resolve_pr_id(&client, &repo.workspace, &repo.slug, id).await?;
 
     let spinner = SpinnerGuard::new(make_spinner(g.json, g.quiet));
     spinner.set_message("Fetching diff...");
-    let body = client.pr_diff(&repo.workspace, &repo.slug, id).await?;
+    // `latin1`: the body was not UTF-8 and is held losslessly (see
+    // `decode_raw`); `--raw` re-encodes it to the exact original bytes.
+    let (body, latin1) =
+        crate::diff::decode_raw(client.pr_diff(&repo.workspace, &repo.slug, id).await?);
     spinner.finish();
 
     // `--file` selectors resolve against the FULL file list first (so index
-    // numbers match the file index shown by `pr view --diff`), then `--`
-    // pathspecs filter the raw text as before.
-    let selectors = crate::diff::parse_file_selectors(file_selectors)?;
-    let body = if !selectors.is_empty() {
-        let all = crate::diff::parser::parse(&body);
-        if all.is_empty() {
-            body
-        } else {
-            let picked = crate::diff::select_files(&all, &selectors);
-            if picked.is_empty() {
+    // numbers match the file index shown by `pr view --diff`). The chosen
+    // files are cut out of the original text verbatim, then `--` pathspecs
+    // filter that text as before.
+    let body = if selectors.is_empty() {
+        body
+    } else {
+        match crate::diff::select_raw_files(&body, &selectors) {
+            Some(picked) if picked.is_empty() => {
                 return Err(BitbucketError::NotFound(
                     "no file matches --file selection".into(),
                 ));
             }
-            crate::diff::render_raw_from_files(&picked)
+            Some(picked) => picked,
+            None => body,
         }
-    } else {
-        body
     };
 
     let body = if paths.is_empty() {
@@ -1131,6 +1177,13 @@ pub async fn diff(
     } else {
         crate::diff::filter_raw_diff(&body, paths)
     };
+    if raw && !g.json && !name_only && !name_status {
+        // Verbatim when piped (`bbr pr diff --raw | git apply` must keep CRLF
+        // and every byte, in any file encoding); sanitized only when shown on
+        // a terminal.
+        return crate::commands::src_cmd::print_file_bytes(&crate::diff::encode_raw(&body, latin1));
+    }
+    let body = crate::diff::display_raw(body, latin1);
 
     // `--json` wins over every display mode: emit the structured shape.
     if g.json {
@@ -1159,10 +1212,6 @@ pub async fn diff(
         } else {
             print_paginated(&rendered)
         }
-    } else if raw {
-        // Verbatim when piped (`bbr pr diff --raw | git apply` must keep CRLF
-        // and every byte); sanitized only when shown on a terminal.
-        crate::output::print_raw(&body)
     } else {
         let theme = Theme::current();
         let files = crate::diff::filter_files(crate::diff::parser::parse(&body), paths);
@@ -1227,10 +1276,14 @@ pub async fn patch(g: &GlobalArgs, id: Option<u64>, output: Option<&str>) -> Res
         let out = serde_json::json!({ "id": id, "file": path, "bytes": body.len() });
         let human = format!("Wrote patch to {path}");
         make_formatter(g).print(&out, &human)
+    } else if !g.json && !std::io::stdout().is_terminal() {
+        // `bbr pr patch 5 | git am` needs the exact bytes (CRLF, any file
+        // encoding); the human renderer sanitizes text for terminals.
+        crate::commands::src_cmd::print_file_bytes(&body)
     } else {
-        let out = serde_json::json!({ "id": id, "patch": body });
-        let fmt = make_formatter(g);
-        fmt.print_diff(&out, &body)
+        let text = String::from_utf8_lossy(&body);
+        let out = serde_json::json!({ "id": id, "patch": text });
+        make_formatter(g).print_diff(&out, &text)
     }
 }
 

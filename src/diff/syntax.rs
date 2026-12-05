@@ -11,8 +11,18 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
 static THEME_SET: OnceLock<ThemeSet> = OnceLock::new();
 
+/// Lines longer than this (bytes) are not syntax-highlighted.
+///
+/// syntect's cost grows quickly with line length, and a minified file is one
+/// multi-hundred-KB line. Such lines render as plain colored text.
+pub const MAX_HIGHLIGHT_LINE_BYTES: usize = 4096;
+
 fn syntax_set() -> &'static SyntaxSet {
-    SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
+    // The renderer feeds lines WITHOUT their trailing newline, so the
+    // no-newlines syntax definitions are required: with the newline-terminated
+    // definitions a `#` or `//` line comment never sees its closing `\n` and
+    // bleeds into every following line.
+    SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_nonewlines)
 }
 
 /// Fallback used only if syntect's bundled theme set is unexpectedly empty.
@@ -75,6 +85,9 @@ impl FileHighlighter {
 
     /// Highlight one line; returns `(style, text)` spans covering `line`.
     pub fn highlight<'a>(&mut self, line: &'a str) -> Vec<(Style, &'a str)> {
+        if line.len() > MAX_HIGHLIGHT_LINE_BYTES {
+            return Vec::new();
+        }
         let Some(h) = self.inner.as_mut() else {
             return Vec::new();
         };
@@ -176,4 +189,51 @@ pub fn spans_to_ansi(spans: &[(Style, String)]) -> String {
     }
     out.push_str("\x1b[0m");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn styles_of(spans: &[(Style, &str)]) -> Vec<(Style, String)> {
+        spans.iter().map(|(s, t)| (*s, (*t).to_string())).collect()
+    }
+
+    /// Highlight `next` after `comment`, and on a fresh highlighter; a line
+    /// comment must not change how the following line is coloured.
+    fn comment_does_not_bleed(path: &str, comment: &str, next: &str) {
+        let mut carried = FileHighlighter::new(path, true);
+        assert!(!carried.highlight(comment).is_empty());
+        let after_comment = styles_of(&carried.highlight(next));
+
+        let mut fresh = FileHighlighter::new(path, true);
+        let alone = styles_of(&fresh.highlight(next));
+
+        assert!(!alone.is_empty());
+        assert_eq!(
+            after_comment, alone,
+            "{path}: {comment:?} bled into the next line"
+        );
+    }
+
+    #[test]
+    fn hash_comment_does_not_colour_the_next_line() {
+        comment_does_not_bleed("script.py", "# just a comment", "value = compute(1, 2)");
+        comment_does_not_bleed("run.sh", "# just a comment", "echo \"hello\"");
+    }
+
+    #[test]
+    fn slash_comment_does_not_colour_the_next_line() {
+        comment_does_not_bleed("lib.rs", "// just a comment", "let value = compute(1, 2);");
+    }
+
+    #[test]
+    fn overlong_lines_are_not_highlighted() {
+        let mut h = FileHighlighter::new("bundle.js", true);
+        let long = format!("var a = \"{}\";", "x".repeat(MAX_HIGHLIGHT_LINE_BYTES));
+        assert!(h.highlight(&long).is_empty());
+        // The highlighter still works for normal lines afterwards.
+        assert!(!h.highlight("var b = 1;").is_empty());
+        assert!(highlight_line("bundle.js", &long).is_empty());
+    }
 }

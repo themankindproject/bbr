@@ -64,7 +64,7 @@ pub async fn add(g: &GlobalArgs, key: Option<&str>, from_stdin: bool, label: &st
         crate::commands::read_secret_stdin()?
     } else {
         key.map(str::to_string).ok_or_else(|| {
-            BitbucketError::Other("no key provided (use --key <k> or --stdin)".into())
+            BitbucketError::Usage("no key provided (use --key <k> or --stdin)".into())
         })?
     };
     let spinner = SpinnerGuard::new(make_spinner(g.json, g.quiet));

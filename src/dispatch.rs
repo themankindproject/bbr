@@ -1,6 +1,6 @@
 //! Top-level command dispatch extracted from `cli.rs`.
 
-use std::io;
+use std::io::{self, IsTerminal};
 
 use clap::CommandFactory;
 use clap_complete::generate;
@@ -17,6 +17,11 @@ use crate::error::{BitbucketError, Result};
 /// How long plain `bbr` waits after its output for the background update
 /// check before exiting anyway.
 const UPDATE_CHECK_GRACE: std::time::Duration = std::time::Duration::from_millis(750);
+
+/// Whether the background "new version available" notice may run.
+fn update_notice_wanted(json: bool, quiet: bool, stderr_is_terminal: bool) -> bool {
+    !json && !quiet && stderr_is_terminal
+}
 
 pub(crate) async fn dispatch(cli: Cli) -> Result<()> {
     let g = &cli.global;
@@ -35,9 +40,16 @@ pub(crate) async fn dispatch(cli: Cli) -> Result<()> {
             // Awaited after the overview so the notice prints after the
             // output, but only briefly: an unreachable GitHub must never hold
             // the prompt hostage (the check's own timeout is 10s).
-            let update_check = tokio::spawn(commands::update::notify_if_outdated());
+            //
+            // The notice is for a person at a terminal: under `--json`,
+            // `--quiet`/`BBR_QUIET` or a redirected stderr the check (and its
+            // network request) is skipped altogether.
+            let update_check = update_notice_wanted(g.json, g.quiet, io::stderr().is_terminal())
+                .then(|| tokio::spawn(commands::update::notify_if_outdated()));
             let result = commands::status::run_overview(g).await;
-            let _ = tokio::time::timeout(UPDATE_CHECK_GRACE, update_check).await;
+            if let Some(update_check) = update_check {
+                let _ = tokio::time::timeout(UPDATE_CHECK_GRACE, update_check).await;
+            }
             result
         }
         Some(Command::Status {
@@ -537,16 +549,19 @@ async fn dispatch_repo(action: RepoAction) -> Result<()> {
         }
         RepoAction::Create {
             slug,
-            private,
+            private: _,
+            public,
             description,
             language,
             enable_issues,
             g,
         } => {
+            // Private is the default; `--private` only restates it (clap
+            // rejects combining it with `--public`).
             commands::repo::create(
                 &g,
                 &slug,
-                private,
+                !public,
                 description.as_deref(),
                 language.as_deref(),
                 enable_issues,
@@ -794,66 +809,10 @@ async fn dispatch_deploy(action: DeployAction) -> Result<()> {
     }
 }
 
-async fn dispatch_issue(action: IssueAction) -> Result<()> {
-    match action {
-        IssueAction::List {
-            limit,
-            status,
-            kind,
-            priority,
-            assignee,
-            query,
-            g,
-        } => {
-            commands::issue::list(
-                &g,
-                limit,
-                status.as_deref(),
-                kind.as_deref(),
-                priority.as_deref(),
-                assignee.as_deref(),
-                query.as_deref(),
-            )
-            .await
-        }
-        IssueAction::View { id, comments, g } => commands::issue::view(&g, id, comments).await,
-        IssueAction::Create {
-            title,
-            body,
-            kind,
-            priority,
-            assignee,
-            g,
-        } => {
-            commands::issue::create(&g, &title, &body, &kind, &priority, assignee.as_deref()).await
-        }
-        IssueAction::Update {
-            id,
-            title,
-            body,
-            status,
-            kind,
-            priority,
-            assignee,
-            g,
-        } => {
-            commands::issue::update(
-                &g,
-                id,
-                title.as_deref(),
-                body.as_deref(),
-                status.as_deref(),
-                kind.as_deref(),
-                priority.as_deref(),
-                assignee.as_deref(),
-            )
-            .await
-        }
-        IssueAction::Comment { id, body, g } => commands::issue::comment(&g, id, &body).await,
-        IssueAction::Comments { id, limit, g } => {
-            commands::issue::list_comments(&g, id, limit).await
-        }
-    }
+/// Every `bbr issue` subcommand fails the same way: the issue tracker was
+/// removed from Bitbucket Cloud, so no request is attempted.
+async fn dispatch_issue(_action: IssueAction) -> Result<()> {
+    commands::issue::removed()
 }
 
 async fn dispatch_variable(action: VariableAction) -> Result<()> {
@@ -920,7 +879,6 @@ fn command_needs_auth(cmd: &Option<Command>) -> bool {
         | Some(Command::Webhook { .. })
         | Some(Command::Src { .. })
         | Some(Command::Deploy { .. })
-        | Some(Command::Issue { .. })
         | Some(Command::Search { .. })
         | Some(Command::Workspace { .. })
         | Some(Command::Variable { .. })
@@ -928,6 +886,9 @@ fn command_needs_auth(cmd: &Option<Command>) -> bool {
         // `open` resolves URLs via the API but its local path is still useful
         // without creds; let the handler produce its own error.
         Some(Command::Open { .. }) => false,
+        // `issue` never talks to the API (the tracker was removed), so its
+        // explanation must win over a missing-credentials error.
+        Some(Command::Issue { .. }) => false,
         // Local / self-service commands.
         Some(Command::Auth { .. })
         | Some(Command::Completion { .. })
@@ -936,5 +897,18 @@ fn command_needs_auth(cmd: &Option<Command>) -> bool {
         | Some(Command::Schema { .. })
         | Some(Command::Update { .. })
         | Some(Command::Doctor { .. }) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_notice_only_for_an_interactive_human_run() {
+        assert!(update_notice_wanted(false, false, true));
+        assert!(!update_notice_wanted(true, false, true), "--json");
+        assert!(!update_notice_wanted(false, true, true), "--quiet");
+        assert!(!update_notice_wanted(false, false, false), "stderr piped");
     }
 }

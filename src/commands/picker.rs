@@ -18,9 +18,10 @@ pub fn can_interact(stdin_is_tty: bool, stdout_is_tty: bool) -> bool {
 
 /// One-line summary of a PR for the choice list.
 fn describe(pr: &PullRequest) -> String {
-    let title = crate::commands::truncate(&pr.title, 60);
-    let dst = pr.destination_branch();
-    let dst = if dst.is_empty() { "?" } else { dst };
+    // Titles and branch names are remote-controlled: strip terminal escapes.
+    let title = crate::commands::truncate(&crate::output::sanitize_human_output(&pr.title), 60);
+    let dst = crate::output::sanitize_human_output(pr.destination_branch());
+    let dst = if dst.is_empty() { "?".into() } else { dst };
     format!("#{} {} (→ {})", pr.id, title, dst)
 }
 

@@ -21,11 +21,24 @@ fn arrow() -> &'static str {
     }
 }
 
+/// Escape remote text for Slack mrkdwn.
+///
+/// Slack parses `<...>` as a control sequence (`<!channel>`, `<!here>`,
+/// `<@U123>`, `<https://x|label>`), so a PR title containing `<!channel>`
+/// would ping the whole channel. Slack's documented rule is to send `&`, `<`
+/// and `>` as HTML entities and nothing else.
+fn slack_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 pub fn format_slack(out: &StatusOut) -> String {
     let mut s = String::new();
     s.push_str(&format!(
         "*Status for `{}` (`{}`)*\n",
-        out.branch, out.repo.full_name
+        slack_escape(&out.branch),
+        slack_escape(&out.repo.full_name)
     ));
     match &out.pr {
         Some(pr) => {
@@ -33,14 +46,14 @@ pub fn format_slack(out: &StatusOut) -> String {
                 "{} PR #{} \"{}\" — *{}*\n",
                 bullet(),
                 pr.id,
-                pr.title,
-                pr.state.to_ascii_uppercase()
+                slack_escape(&pr.title),
+                slack_escape(&pr.state.to_ascii_uppercase())
             ));
             s.push_str(&format!(
                 "  {} {} | by @{}",
                 arrow(),
-                pr.destination,
-                pr.author.as_deref().unwrap_or("unknown")
+                slack_escape(&pr.destination),
+                slack_escape(pr.author.as_deref().unwrap_or("unknown"))
             ));
             s.push_str(&format!(
                 " | {} comments, {} tasks\n",
@@ -51,10 +64,11 @@ pub fn format_slack(out: &StatusOut) -> String {
                     .reviewers
                     .iter()
                     .map(|r| {
+                        let name = slack_escape(&r.display_name);
                         if r.approved {
-                            format!("@{} (approved)", r.display_name)
+                            format!("@{name} (approved)")
                         } else {
-                            format!("@{}", r.display_name)
+                            format!("@{name}")
                         }
                     })
                     .collect();
@@ -70,13 +84,13 @@ pub fn format_slack(out: &StatusOut) -> String {
             s.push_str(&format!(
                 "{} Pipeline — *{}*\n",
                 bullet(),
-                p.state.to_ascii_uppercase()
+                slack_escape(&p.state.to_ascii_uppercase())
             ));
             if !p.failing_steps.is_empty() {
                 s.push_str(&format!(
                     "  {} Build step \"{}\" failed\n",
                     arrow(),
-                    p.failing_steps.join(", ")
+                    slack_escape(&p.failing_steps.join(", "))
                 ));
             }
             s.push_str(&format!(
@@ -100,7 +114,7 @@ pub fn format_slack(out: &StatusOut) -> String {
                 } else {
                     "[~]"
                 };
-                format!("{} {}", glyph, c.key)
+                format!("{} {}", glyph, slack_escape(&c.key))
             })
             .collect();
         s.push_str(&format!(
@@ -246,6 +260,50 @@ mod tests {
         assert!(s.contains("Fix bug"));
         assert!(s.contains("OPEN"));
         assert!(s.contains("@alice"));
+    }
+
+    #[test]
+    fn slack_export_escapes_mentions_and_markup_in_remote_text() {
+        let mut out = minimal_status();
+        out.branch = "feat/<!here>".into();
+        out.pr = Some(BranchPrSummary {
+            id: 7,
+            state: "OPEN".into(),
+            title: "Ship <!channel> & <@U123> <https://evil.example|click>".into(),
+            source: "feat".into(),
+            destination: "main".into(),
+            url: None,
+            author: Some("mal<lory".into()),
+            comment_count: 0,
+            task_count: 0,
+            reviewers: vec![],
+            lines_added: None,
+            lines_removed: None,
+            created_on: None,
+            description: None,
+            conflicts: None,
+        });
+        out.pipeline = Some(PipelineSummary {
+            uuid: "u".into(),
+            state: "FAILED".into(),
+            duration_seconds: 1,
+            branch: None,
+            commit: None,
+            url: None,
+            failing_steps: vec!["build <!everyone>".into()],
+            steps: vec![],
+        });
+        let s = format_slack(&out);
+        assert!(!s.contains("<!"), "a Slack control sequence survived: {s}");
+        assert!(!s.contains("<@"), "{s}");
+        assert!(!s.contains("<https"), "{s}");
+        assert!(
+            s.contains("Ship &lt;!channel&gt; &amp; &lt;@U123&gt;"),
+            "{s}"
+        );
+        assert!(s.contains("feat/&lt;!here&gt;"), "{s}");
+        assert!(s.contains("@mal&lt;lory"), "{s}");
+        assert!(s.contains("build &lt;!everyone&gt;"), "{s}");
     }
 
     #[test]

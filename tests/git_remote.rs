@@ -39,6 +39,9 @@ fn accepts_cloud_https_scp_and_explicit_ssh_urls() {
         "ssh://git@bitbucket.org/team/repo.git",
         "ssh://git@bitbucket.org:22/team/repo.git",
         "ssh://git@altssh.bitbucket.org:443/team/repo.git",
+        // Bitbucket's dedicated Git-over-SSH host (bitbucket.org SSH is retired).
+        "git@ssh.bitbucket.org:team/repo.git",
+        "ssh://git@ssh.bitbucket.org/team/repo.git",
         "git@work-bitbucket:team/repo.git",
         "ssh://git@work-bitbucket/team/repo.git",
     ] {

@@ -162,3 +162,232 @@ fn config_set_preserves_unknown_keys() {
     );
     assert!(text.contains("theme = \"light\""), "{text}");
 }
+
+#[cfg(unix)]
+#[test]
+fn config_save_keeps_a_symlinked_config_file_a_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let home = tempdir().unwrap();
+    // A dotfiles checkout holds the real file; ~/.config/bbr/config.toml links to it.
+    let dotfiles = home.path().join("dotfiles");
+    fs::create_dir(&dotfiles).unwrap();
+    let real = dotfiles.join("config.toml");
+    fs::write(&real, "[ui]\ntheme = \"dark\"\n").unwrap();
+    let dir = home.path().join("bbr");
+    fs::create_dir(&dir).unwrap();
+    let link = dir.join("config.toml");
+    symlink(&real, &link).unwrap();
+
+    bbr(&home)
+        .args(["config", "set", "ui.theme", "light"])
+        .assert()
+        .success();
+
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "config.toml must still be a symlink"
+    );
+    let saved: toml::Value = toml::from_str(&fs::read_to_string(&real).unwrap()).unwrap();
+    assert_eq!(saved["ui"]["theme"].as_str(), Some("light"));
+    assert_eq!(
+        fs::read_dir(&dotfiles).unwrap().count(),
+        1,
+        "no temp file left"
+    );
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temp file left");
+}
+
+#[cfg(unix)]
+#[test]
+fn auth_setup_keeps_a_symlinked_credentials_file_a_symlink_and_private() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let home = tempdir().unwrap();
+    let dotfiles = home.path().join("dotfiles");
+    fs::create_dir(&dotfiles).unwrap();
+    let real = dotfiles.join("credentials.toml");
+    fs::write(
+        &real,
+        "[default]\nusername = \"old\"\ntoken = \"old-token\"\n",
+    )
+    .unwrap();
+    let dir = home.path().join("bbr");
+    fs::create_dir(&dir).unwrap();
+    let link = dir.join("credentials.toml");
+    symlink(&real, &link).unwrap();
+
+    bbr(&home)
+        .args(["auth", "setup", "--username", "new-user", "--token-stdin"])
+        .write_stdin("new-token\n")
+        .assert()
+        .success();
+
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    let saved: toml::Value = toml::from_str(&fs::read_to_string(&real).unwrap()).unwrap();
+    assert_eq!(saved["default"]["username"].as_str(), Some("new-user"));
+    assert_eq!(saved["default"]["token"].as_str(), Some("new-token"));
+    assert_eq!(
+        fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn contexts_are_written_in_sorted_order() {
+    let home = tempdir().unwrap();
+    for name in ["zulu", "alpha", "mike"] {
+        bbr(&home)
+            .args(["context", "create", name, "--set-workspace", "ws"])
+            .assert()
+            .success();
+    }
+    let text = fs::read_to_string(home.path().join("bbr/config.toml")).unwrap();
+    let alpha = text.find("[contexts.alpha]").unwrap();
+    let mike = text.find("[contexts.mike]").unwrap();
+    let zulu = text.find("[contexts.zulu]").unwrap();
+    assert!(alpha < mike && mike < zulu, "{text}");
+}
+
+#[test]
+fn config_set_workspace_stores_no_empty_username_and_show_reports_it_unset() {
+    let home = tempdir().unwrap();
+    bbr(&home)
+        .args(["config", "set", "workspace", "my-ws"])
+        .assert()
+        .success();
+
+    let creds = fs::read_to_string(home.path().join("bbr/credentials.toml")).unwrap();
+    assert!(
+        !creds.contains("username"),
+        "no fabricated username: {creds}"
+    );
+    assert!(creds.contains("workspace = \"my-ws\""), "{creds}");
+
+    let out = bbr(&home)
+        .args(["config", "show", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let shown: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(shown["workspace"], "my-ws");
+    assert!(shown["username"].is_null(), "{shown}");
+    assert_eq!(shown["has_token"], false);
+
+    let human = bbr(&home).args(["config", "show"]).output().unwrap();
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains("username:         (not set)"), "{text}");
+
+    // The file written without a username is still a loadable credentials
+    // file, and storing a login later keeps the workspace.
+    bbr(&home)
+        .args(["auth", "setup", "--username", "u", "--token-stdin"])
+        .write_stdin("t\n")
+        .assert()
+        .success();
+    let shown = bbr(&home)
+        .args(["config", "show", "--json"])
+        .output()
+        .unwrap();
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(shown["workspace"], "my-ws");
+    assert_eq!(shown["username"], "u");
+}
+
+#[test]
+fn config_path_json_reports_only_the_two_paths() {
+    let home = tempdir().unwrap();
+    let out = bbr(&home)
+        .args(["config", "path", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let object = value.as_object().unwrap();
+    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["config_path", "credentials_path"], "{value}");
+    assert!(value["config_path"]
+        .as_str()
+        .unwrap()
+        .ends_with("config.toml"));
+    assert!(value["credentials_path"]
+        .as_str()
+        .unwrap()
+        .ends_with("credentials.toml"));
+}
+
+#[test]
+fn invalid_config_input_is_a_usage_error() {
+    let home = tempdir().unwrap();
+    // Unknown key and bad theme are typos, not operational failures.
+    bbr(&home)
+        .args(["config", "set", "no.such.key", "x"])
+        .assert()
+        .code(64);
+    bbr(&home)
+        .args(["config", "set", "ui.theme", "neon"])
+        .assert()
+        .code(64);
+    bbr(&home)
+        .args(["config", "set", "workspace", "bad/slug"])
+        .assert()
+        .code(64);
+    bbr(&home)
+        .args(["schema", "no-such-model"])
+        .assert()
+        .code(64);
+}
+
+#[test]
+fn context_name_and_lookup_errors_have_distinct_exit_codes() {
+    let home = tempdir().unwrap();
+    // An empty name would be saved as `active_context = ""` and break every command.
+    bbr(&home)
+        .args([
+            "context",
+            "create",
+            "",
+            "--set-workspace",
+            "ws",
+            "--set-active",
+        ])
+        .assert()
+        .code(64);
+    assert!(
+        !home.path().join("bbr/config.toml").exists(),
+        "nothing may be written for a rejected name"
+    );
+    bbr(&home)
+        .args(["context", "create", "   ", "--set-workspace", "ws"])
+        .assert()
+        .code(64);
+
+    bbr(&home)
+        .args(["context", "use", "missing"])
+        .assert()
+        .code(3);
+    bbr(&home)
+        .args(["context", "delete", "missing", "--yes"])
+        .assert()
+        .code(3);
+
+    bbr(&home)
+        .args(["context", "create", "dup", "--set-workspace", "ws"])
+        .assert()
+        .success();
+    bbr(&home)
+        .args(["context", "create", "dup", "--set-workspace", "ws"])
+        .assert()
+        .code(64);
+}

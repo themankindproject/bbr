@@ -1,6 +1,6 @@
 //! Deployment, environment, and deploy-key endpoints.
 use super::BitbucketClient;
-use crate::error::{BitbucketError, Result};
+use crate::error::Result;
 use serde::{Deserialize, Serialize};
 
 // ---- Deploy Keys ----------------------------------------------------------
@@ -78,10 +78,38 @@ pub struct DeploymentRelease {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeploymentState {
+    /// `IN_PROGRESS`, `UNDEPLOYED` or `COMPLETED`. (Older/legacy payloads put
+    /// the outcome straight here, e.g. `SUCCESSFUL`.)
     #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub url: Option<String>,
+    /// The outcome of a `COMPLETED` deployment: `SUCCESSFUL`, `FAILED` or
+    /// `STOPPED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<DeploymentStatus>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeploymentStatus {
+    #[serde(default)]
+    pub name: String,
+}
+
+impl DeploymentState {
+    /// The state a user cares about. Bitbucket reports a finished deployment
+    /// as `{"name": "COMPLETED", "status": {"name": "SUCCESSFUL"}}`, so the
+    /// bare `name` cannot tell a good deploy from a failed one; the status is
+    /// used when present. The legacy flat shape (`name` already holds the
+    /// outcome) passes through unchanged.
+    pub fn effective_state(&self) -> &str {
+        if self.name.eq_ignore_ascii_case("COMPLETED") {
+            if let Some(status) = self.status.as_ref().filter(|s| !s.name.is_empty()) {
+                return &status.name;
+            }
+        }
+        &self.name
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -118,20 +146,9 @@ pub struct EnvVariable {
     pub secured: bool,
 }
 
-/// Add actionable context to a 404 from the environment-deployment
-/// endpoints. These paths are used by the Bitbucket UI but are absent from
-/// the published REST API; when they disappear the bare "not found" is
-/// misleading.
-fn deployment_endpoint_error(error: BitbucketError) -> BitbucketError {
-    match error {
-        BitbucketError::NotFound(message) => BitbucketError::NotFound(format!(
-            "{message}; the deployments_config environment endpoint is not part of Bitbucket's published REST API. Verify the environment UUID, or trigger the deployment pipeline with `bbr ci trigger`"
-        )),
-        other => other,
-    }
-}
-
 impl BitbucketClient {
+    /// `GET /repositories/{ws}/{slug}/deployments` — the public deployment
+    /// list (the swagger documents no query parameters for it).
     pub async fn list_deployments(
         &self,
         workspace: &str,
@@ -233,27 +250,6 @@ impl BitbucketClient {
         self.send_empty(reqwest::Method::DELETE, &path, None).await
     }
 
-    pub async fn trigger_deployment(
-        &self,
-        workspace: &str,
-        slug: &str,
-        env_uuid: &str,
-        commit: &str,
-    ) -> Result<Deployment> {
-        let env_uuid = crate::api::pipeline::uuid_path(env_uuid);
-        let path = format!(
-            "/repositories/{workspace}/{slug}/deployments_config/environments/{env_uuid}/changes"
-        );
-        let body = serde_json::json!({
-            "commit": {
-                "hash": commit
-            }
-        });
-        self.post(&path, &body)
-            .await
-            .map_err(deployment_endpoint_error)
-    }
-
     /// Fetch a single deployment by UUID (`GET /deployments/{uuid}`).
     ///
     /// Accepts the UUID with or without braces (braces are required in the
@@ -267,31 +263,6 @@ impl BitbucketClient {
         let uuid = crate::api::pipeline::uuid_path_braced(deployment_uuid);
         let path = format!("/repositories/{workspace}/{slug}/deployments/{uuid}");
         self.send(reqwest::Method::GET, &path, None).await
-    }
-
-    /// List an environment's deployment history, most recent first
-    /// (`GET .../environments/{env}/changes`).
-    ///
-    /// This is the authoritative "what is currently deployed here" source —
-    /// the global `/deployments` list omits deployments of repos that have
-    /// several, so rollback resolves the environment's own history.
-    pub async fn list_deployments_for_environment(
-        &self,
-        workspace: &str,
-        slug: &str,
-        env_uuid: &str,
-        limit: u32,
-    ) -> Result<Vec<Deployment>> {
-        let env_uuid = crate::api::pipeline::uuid_path(env_uuid);
-        let pagelen = limit.clamp(1, 100);
-        let path = format!(
-            "/repositories/{workspace}/{slug}/deployments_config/environments/{env_uuid}/changes?pagelen={pagelen}"
-        );
-        let all = self
-            .fetch_all_pages::<Deployment>(&path, limit as usize)
-            .await
-            .map_err(deployment_endpoint_error)?;
-        Ok(all)
     }
 
     // ---- Deploy Keys ------------------------------------------------------

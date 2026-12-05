@@ -6,7 +6,7 @@ use crate::commands::{
     aborted, client, confirm_destructive, make_formatter, make_spinner, resolve_repo,
     table_or_empty, SpinnerGuard,
 };
-use crate::error::Result;
+use crate::error::{BitbucketError, Result};
 use crate::output::table::Table;
 use serde::Serialize;
 
@@ -68,6 +68,23 @@ pub async fn list(g: &GlobalArgs) -> Result<()> {
     fmt.print(&out, &human)
 }
 
+/// Bitbucket schedules take a Quartz cron expression with *seven*
+/// space-separated fields (second, minute, hour, day-of-month, month,
+/// day-of-week, year), e.g. `0 0 12 * * ? *` for every day at 12:00 UTC. A
+/// classic five-field crontab line (`0 2 * * *`) is a different dialect and
+/// would be rejected by the API with an opaque error, so say so up front.
+fn validate_cron(cron: &str) -> Result<()> {
+    let fields = cron.split_whitespace().count();
+    if fields == 7 {
+        return Ok(());
+    }
+    Err(BitbucketError::Usage(format!(
+        "invalid --cron {cron:?}: expected a Quartz cron expression with 7 fields \
+         (second minute hour day-of-month month day-of-week year), found {fields}; \
+         e.g. \"0 0 12 * * ? *\" runs every day at 12:00 UTC"
+    )))
+}
+
 pub async fn create(
     g: &GlobalArgs,
     cron: &str,
@@ -75,6 +92,7 @@ pub async fn create(
     pipeline: Option<&str>,
     enabled: bool,
 ) -> Result<()> {
+    validate_cron(cron)?;
     let repo = resolve_repo(g)?;
     let api = client(g)?;
 
@@ -119,19 +137,40 @@ pub async fn view(g: &GlobalArgs, uuid: &str) -> Result<()> {
     fmt.print(&out, &human)
 }
 
+/// What `schedules update` is allowed to send. The API's PUT body only has
+/// `enabled`; a `cron_pattern` in it was silently ignored, so `--cron` would
+/// report success while changing nothing.
+fn update_enabled(cron: Option<&str>, enabled: Option<bool>) -> Result<bool> {
+    if cron.is_some() {
+        return Err(BitbucketError::Usage(
+            "--cron cannot be changed on an existing schedule (Bitbucket only lets a schedule be \
+             enabled or disabled): delete it and create a new one with `bbr ci schedules create \
+             --cron ...`"
+                .into(),
+        ));
+    }
+    enabled.ok_or_else(|| {
+        BitbucketError::Usage(
+            "nothing to update: pass --enabled true|false (--cron is not supported on update)"
+                .into(),
+        )
+    })
+}
+
 pub async fn update(
     g: &GlobalArgs,
     uuid: &str,
     cron: Option<&str>,
     enabled: Option<bool>,
 ) -> Result<()> {
+    let enabled = update_enabled(cron, enabled)?;
     let repo = resolve_repo(g)?;
     let api = client(g)?;
 
     let spinner = SpinnerGuard::new(make_spinner(g.json, g.quiet));
     spinner.set_message("Updating schedule...");
     let schedule = api
-        .update_schedule(&repo.workspace, &repo.slug, uuid, cron, enabled)
+        .update_schedule(&repo.workspace, &repo.slug, uuid, enabled)
         .await?;
     spinner.finish();
 
@@ -191,4 +230,31 @@ pub async fn executions(g: &GlobalArgs, uuid: &str, limit: u32) -> Result<()> {
     }
     let human = table.render();
     fmt.print(&execs, &human)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cron_needs_seven_quartz_fields() {
+        assert!(validate_cron("0 0 12 * * ? *").is_ok());
+        assert!(validate_cron("  0 30 9 ? * MON-FRI *  ").is_ok());
+        for bad in ["0 2 * * *", "0 0 2 * * ?", "0 0 12 * * ? * *", "", "daily"] {
+            let err = validate_cron(bad).unwrap_err();
+            assert!(matches!(err, BitbucketError::Usage(_)), "{bad:?}: {err:?}");
+            assert!(err.to_string().contains("7 fields"), "{err}");
+        }
+    }
+
+    #[test]
+    fn update_only_toggles_enabled() {
+        assert!(update_enabled(None, Some(false)).is_ok_and(|e| !e));
+        assert!(update_enabled(None, Some(true)).unwrap());
+        let err = update_enabled(Some("0 0 12 * * ? *"), Some(true)).unwrap_err();
+        assert!(matches!(err, BitbucketError::Usage(_)), "{err:?}");
+        assert!(err.to_string().contains("delete it and create"), "{err}");
+        let err = update_enabled(None, None).unwrap_err();
+        assert!(matches!(err, BitbucketError::Usage(_)), "{err:?}");
+    }
 }

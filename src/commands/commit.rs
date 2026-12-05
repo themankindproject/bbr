@@ -4,9 +4,7 @@ use serde::Serialize;
 
 use crate::api::status::{BuildStatus, BuildStatusRequest};
 use crate::cli::GlobalArgs;
-use crate::commands::{
-    client, current_head, make_formatter, make_spinner, resolve_repo, SpinnerGuard,
-};
+use crate::commands::{client, make_formatter, make_spinner, resolve_repo, SpinnerGuard};
 use crate::error::{BitbucketError, Result};
 
 #[derive(Debug, Serialize)]
@@ -33,8 +31,11 @@ pub async fn set_status(
 ) -> Result<()> {
     let repo = resolve_repo(g)?;
     let commit = match commit {
-        Some(commit) => commit.to_string(),
-        None => current_head()?.commit,
+        Some(commit) if !commit.trim().is_empty() => commit.trim().to_string(),
+        Some(_) => return Err(BitbucketError::Usage("commit must not be empty".into())),
+        // The full SHA, and no branch required: CI checkouts are usually a
+        // detached HEAD.
+        None => crate::git::head_commit_full()?,
     };
     let req = BuildStatusRequest {
         key: key.to_string(),

@@ -76,8 +76,26 @@ pub fn resolve_with_source() -> Result<(Credentials, CredentialSource)> {
 }
 
 fn from_env() -> Option<Credentials> {
-    let username = std::env::var(ENV_USERNAME).ok()?;
-    let token = std::env::var(ENV_TOKEN).ok()?;
+    let (username, token) = match (std::env::var(ENV_USERNAME), std::env::var(ENV_TOKEN)) {
+        (Ok(username), Ok(token)) => (username, token),
+        (Err(_), Err(_)) => return None,
+        // Half-configured env auth silently using a different identity from
+        // the credentials file is confusing; say why the env is ignored.
+        (Ok(_), Err(_)) => {
+            crate::log_warn!(
+                "{ENV_USERNAME} is set but {ENV_TOKEN} is not; ignoring environment credentials. \
+                 Set both for env-based auth."
+            );
+            return None;
+        }
+        (Err(_), Ok(_)) => {
+            crate::log_warn!(
+                "{ENV_TOKEN} is set but {ENV_USERNAME} is not; ignoring environment credentials. \
+                 Set both for env-based auth."
+            );
+            return None;
+        }
+    };
     let username = username.trim().to_string();
     let token_trimmed = token.trim().to_string();
     if token_trimmed.is_empty() {

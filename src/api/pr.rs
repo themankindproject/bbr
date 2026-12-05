@@ -138,7 +138,7 @@ pub struct CommitRef {
 pub struct Links {
     #[serde(default)]
     pub html: Link,
-    #[serde(default)]
+    #[serde(default, rename = "self")]
     pub self_: Option<Link>,
 }
 
@@ -193,6 +193,7 @@ impl PullRequest {
 
         let mut entries: Vec<Entry> = Vec::new();
         let mut merge = |p: &Participant, requested: bool| {
+            let p = &p.with_hoisted_identity();
             if let Some(entry) = entries.iter_mut().find(|e| e.participant.same_person(p)) {
                 entry.requested |= requested;
                 entry.participant.approved |= p.approved;
@@ -280,22 +281,69 @@ impl Participant {
             .is_some_and(|s| s.eq_ignore_ascii_case("changes_requested"))
     }
 
-    /// Identity match across `reviewers` and `participants` entries, which
-    /// Bitbucket can return with different field coverage for the same user:
-    /// prefer UUID, fall back to nickname, then display name.
-    pub fn same_person(&self, other: &Participant) -> bool {
-        if let (Some(a), Some(b)) = (&self.uuid, &other.uuid) {
-            return a.eq_ignore_ascii_case(b);
+    /// Identity fields live at the top level for accounts (`author`,
+    /// `reviewers`) but under `user` for `participants` entries
+    /// (`{user, role, approved, state}`). These accessors read either shape.
+    pub fn effective_uuid(&self) -> Option<&str> {
+        self.uuid
+            .as_deref()
+            .or_else(|| self.user.as_ref()?.uuid.as_deref())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn effective_nickname(&self) -> Option<&str> {
+        self.nickname
+            .as_deref()
+            .or_else(|| self.user.as_ref()?.nickname.as_deref())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn effective_display_name(&self) -> &str {
+        if !self.display_name.is_empty() {
+            return &self.display_name;
         }
-        if let (Some(a), Some(b)) = (&self.nickname, &other.nickname) {
+        self.user
+            .as_ref()
+            .map(|u| u.display_name.as_str())
+            .unwrap_or_default()
+    }
+
+    /// Identity match across `reviewers` and `participants` entries, which
+    /// Bitbucket returns in different shapes for the same user: prefer UUID,
+    /// fall back to nickname, then display name. When both sides carry a
+    /// UUID it is decisive: two different people can share a display name.
+    pub fn same_person(&self, other: &Participant) -> bool {
+        if let (Some(a), Some(b)) = (self.effective_uuid(), other.effective_uuid()) {
+            return crate::api::pipeline::normalize_uuid(a)
+                .eq_ignore_ascii_case(&crate::api::pipeline::normalize_uuid(b));
+        }
+        if let (Some(a), Some(b)) = (self.effective_nickname(), other.effective_nickname()) {
             return a == b;
         }
-        !self.display_name.is_empty() && self.display_name == other.display_name
+        let name = self.effective_display_name();
+        !name.is_empty() && name == other.effective_display_name()
+    }
+
+    /// A copy with `user.*` identity hoisted to the top-level fields.
+    fn with_hoisted_identity(&self) -> Participant {
+        let mut p = self.clone();
+        if p.display_name.is_empty() {
+            p.display_name = self.effective_display_name().to_string();
+        }
+        if p.uuid.is_none() {
+            p.uuid = self.effective_uuid().map(str::to_string);
+        }
+        if p.nickname.is_none() {
+            p.nickname = self.effective_nickname().map(str::to_string);
+        }
+        p
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
+    // `fields=` filters can omit it; a missing name must not fail the decode.
+    #[serde(default)]
     pub display_name: String,
     #[serde(default)]
     pub uuid: Option<String>,
@@ -361,10 +409,13 @@ pub struct PullRequestTask {
 pub struct PullRequestConflict {
     #[serde(default)]
     pub path: String,
-    #[serde(default)]
+    /// The API calls this `scenario` (`content`, `delete_modify`, ...).
+    #[serde(default, alias = "scenario")]
     pub conflict_type: Option<String>,
     #[serde(default)]
     pub kind: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
 }
 
 /// Body for `POST /repositories/{ws}/{slug}/pullrequests`.
@@ -453,11 +504,146 @@ pub struct MergePrRequest {
     pub message: Option<String>,
 }
 
+/// How long [`BitbucketClient::merge_pr`] waits for an accepted (202) merge.
+const MERGE_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const MERGE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Largest `pagelen` the pull-request list endpoint accepts.
+const MAX_PR_PAGELEN: u32 = 50;
+
+/// Upper bound on open pull requests examined for one source branch.
+const MAX_BRANCH_PR_SCAN: usize = 1000;
+
+/// Upper bound on pull requests examined for a client-side name filter.
+const MAX_NAME_FILTER_SCAN: usize = 1000;
+
+/// Participant identity is nested under `user` (the API has no top-level
+/// identity on participant entries).
+const PARTICIPANT_FIELDS: &str = "participants.user.display_name,participants.user.uuid,\
+     participants.user.nickname,participants.role,participants.approved,participants.state";
+
+/// Reviewers are plain accounts.
+const REVIEWER_FIELDS: &str = "reviewers.display_name,reviewers.uuid,reviewers.nickname";
+
+const PR_LIST_FIELDS: &str = "values.id,values.state,values.title,values.draft,\
+     values.source.branch.name,values.source.commit.hash,values.destination.branch.name,\
+     values.author.display_name,values.author.uuid,values.author.nickname,values.links.html.href,\
+     values.comment_count,values.task_count,values.close_source_branch,values.updated_on,\
+     values.reviewers.display_name,values.reviewers.uuid,values.reviewers.nickname,\
+     values.participants.user.display_name,values.participants.user.uuid,\
+     values.participants.user.nickname,values.participants.role,values.participants.approved,\
+     values.participants.state";
+
+/// A pull request whose source lives in `full_name` (`ws/slug`). A missing
+/// source repository is kept: field-filtered or legacy payloads omit it.
+fn is_from_repository(pr: &PullRequest, full_name: &str) -> bool {
+    pr.source
+        .repository
+        .as_ref()
+        .map(|r| r.full_name.trim())
+        .filter(|name| !name.is_empty())
+        .is_none_or(|name| name.eq_ignore_ascii_case(full_name))
+}
+
+/// How an `--author`/`--reviewer` value identifies a user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UserFilter {
+    /// Braced account UUID: filtered server-side.
+    Uuid(String),
+    /// Atlassian account id: filtered server-side.
+    AccountId(String),
+    /// Display name or nickname: matched client-side.
+    Name(String),
+}
+
+impl UserFilter {
+    fn parse(flag: &str, raw: &str) -> Result<Self> {
+        let value = raw.trim();
+        if value.is_empty() || value.contains('"') {
+            return Err(BitbucketError::Usage(format!(
+                "invalid {flag} value: it must be non-empty and contain no double-quotes"
+            )));
+        }
+        if is_uuid(value) {
+            return Ok(UserFilter::Uuid(super::pipeline::ensure_uuid_braces(value)));
+        }
+        if is_account_id(value) {
+            return Ok(UserFilter::AccountId(value.to_string()));
+        }
+        Ok(UserFilter::Name(value.to_string()))
+    }
+
+    fn is_name(&self) -> bool {
+        matches!(self, UserFilter::Name(_))
+    }
+
+    fn server_clause(&self, field: &str) -> Option<String> {
+        match self {
+            UserFilter::Uuid(uuid) => {
+                Some(format!("{field}.uuid%3D%22{}%22", super::url_encode(uuid)))
+            }
+            UserFilter::AccountId(id) => Some(format!(
+                "{field}.account_id%3D%22{}%22",
+                super::url_encode(id)
+            )),
+            UserFilter::Name(_) => None,
+        }
+    }
+
+    fn matches(&self, p: &Participant) -> bool {
+        match self {
+            UserFilter::Name(name) => {
+                p.effective_display_name().eq_ignore_ascii_case(name)
+                    || p.effective_nickname()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            }
+            UserFilter::Uuid(uuid) => p.effective_uuid().is_some_and(|u| {
+                super::pipeline::normalize_uuid(u)
+                    .eq_ignore_ascii_case(&super::pipeline::normalize_uuid(uuid))
+            }),
+            UserFilter::AccountId(_) => true,
+        }
+    }
+}
+
+/// A UUID in 8-4-4-4-12 hex form, braced or not.
+fn is_uuid(value: &str) -> bool {
+    let inner = value
+        .strip_prefix('{')
+        .and_then(|v| v.strip_suffix('}'))
+        .unwrap_or(value);
+    let groups: Vec<&str> = inner.split('-').collect();
+    groups.len() == 5
+        && groups
+            .iter()
+            .zip([8, 4, 4, 4, 12])
+            .all(|(g, n)| g.len() == n && g.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Atlassian account ids: `<number>:<uuid>` or a legacy 24-hex-digit id.
+fn is_account_id(value: &str) -> bool {
+    match value.split_once(':') {
+        Some((prefix, rest)) => {
+            !prefix.is_empty()
+                && prefix.bytes().all(|b| b.is_ascii_digit())
+                && !rest.is_empty()
+                && rest.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        }
+        None => value.len() == 24 && value.bytes().all(|b| b.is_ascii_hexdigit()),
+    }
+}
+
 impl BitbucketClient {
     /// `GET /repositories/{ws}/{slug}/pullrequests`
     ///
-    /// When `limit > 100` (Bitbucket's max page size), this follows `next`
-    /// links across multiple pages automatically.
+    /// Follows `next` links until `limit` pull requests are collected (the
+    /// endpoint caps `pagelen` at 50 and rejects larger values).
+    ///
+    /// `author`/`reviewer` accept an account UUID or an Atlassian account id
+    /// (filtered server-side) or a display name/nickname. The API cannot
+    /// filter on names (`author.display_name` is not a filterable field), so
+    /// names are matched client-side over at most [`MAX_NAME_FILTER_SCAN`]
+    /// pull requests.
     #[allow(clippy::too_many_arguments)]
     pub async fn list_prs(
         &self,
@@ -471,73 +657,39 @@ impl BitbucketClient {
         sort: Option<&str>,
         order: Option<&str>,
     ) -> Result<Vec<PullRequest>> {
-        // The API's default (and only) unfiltered listing is OPEN. "all" must
-        // query every state explicitly and merge the results; otherwise
-        // merged/declined PRs are silently omitted.
-        if state == PrState::All {
-            let mut combined = Vec::new();
-            for concrete in [PrState::Open, PrState::Merged, PrState::Declined] {
-                combined.extend(
-                    Box::pin(self.list_prs(
-                        workspace,
-                        slug,
-                        concrete,
-                        limit,
-                        author,
-                        source_branch,
-                        reviewer,
-                        sort,
-                        order,
-                    ))
-                    .await?,
-                );
-            }
-            let mut seen = std::collections::HashSet::new();
-            combined.retain(|pr| seen.insert(pr.id));
-            let field = sort.unwrap_or("updated_on");
-            let ascending = order == Some("asc");
-            combined.sort_by(|a, b| {
-                let key = |pr: &PullRequest| {
-                    if field == "created_on" {
-                        pr.created_on.clone()
-                    } else {
-                        pr.updated_on.clone()
-                    }
-                };
-                let ordering = key(a).cmp(&key(b));
-                if ascending {
-                    ordering
-                } else {
-                    ordering.reverse()
-                }
-            });
-            combined.truncate(limit as usize);
-            return Ok(combined);
+        if limit == 0 {
+            return Ok(Vec::new());
         }
-
-        let pagelen = limit.min(100);
-        let sort_field = sort.unwrap_or("updated_on");
+        let pagelen = limit.min(MAX_PR_PAGELEN);
+        let sort_field = match sort.unwrap_or("updated_on") {
+            field @ ("updated_on" | "created_on" | "title" | "id") => field,
+            other => {
+                return Err(BitbucketError::Usage(format!(
+                    "invalid --sort '{other}' (expected updated_on|created_on|title|id)"
+                )))
+            }
+        };
         let sort_prefix = if order == Some("asc") { "" } else { "-" };
 
-        // Build query params
         let mut q_parts: Vec<String> = Vec::new();
         if let Some(s) = state.as_query() {
             q_parts.push(format!("state%3D%22{s}%22"));
         }
-        if let Some(a) = author {
-            if a.contains('"') {
-                return Err(BitbucketError::Other(
-                    "invalid --author filter value: double-quotes are not allowed".to_string(),
-                ));
-            }
-            q_parts.push(format!(
-                "author.display_name%3D%22{}%22",
-                super::url_encode(a)
-            ));
+        let author = author
+            .map(|a| UserFilter::parse("--author", a))
+            .transpose()?;
+        let reviewer = reviewer
+            .map(|r| UserFilter::parse("--reviewer", r))
+            .transpose()?;
+        if let Some(clause) = author.as_ref().and_then(|f| f.server_clause("author")) {
+            q_parts.push(clause);
+        }
+        if let Some(clause) = reviewer.as_ref().and_then(|f| f.server_clause("reviewers")) {
+            q_parts.push(clause);
         }
         if let Some(b) = source_branch {
             if b.contains('"') {
-                return Err(BitbucketError::Other(
+                return Err(BitbucketError::Usage(
                     "invalid --source-branch filter value: double-quotes are not allowed"
                         .to_string(),
                 ));
@@ -547,67 +699,62 @@ impl BitbucketClient {
                 super::url_encode(b)
             ));
         }
-        if let Some(r) = reviewer {
-            if r.contains('"') {
-                return Err(BitbucketError::Other(
-                    "invalid --reviewer filter value: double-quotes are not allowed".to_string(),
-                ));
-            }
-            q_parts.push(format!(
-                "reviewers.display_name%3D%22{}%22",
-                super::url_encode(r)
-            ));
-        }
 
         let q_param = if q_parts.is_empty() {
             String::new()
         } else {
             format!("&q={}", q_parts.join("+AND+"))
         };
+        // Without a state filter the API returns only OPEN pull requests.
+        // `state` may be repeated, which keeps "all" sorted and paginated
+        // server-side.
+        let state_param = if state == PrState::All {
+            "&state=OPEN&state=MERGED&state=DECLINED&state=SUPERSEDED"
+        } else {
+            ""
+        };
 
-        // Try with fields= first for smaller payloads, fallback without if it fails.
-        // Include next/size/pagelen so pagination metadata survives the fields filter.
-        // uuid fields are required by the dashboard's identity matching and by
-        // reviewer add/remove round-trips.
-        let fields = "values.id,values.state,values.title,values.draft,\
-             values.source.branch.name,values.source.commit.hash,values.destination.branch.name,\
-             values.author.display_name,values.author.uuid,values.links.html.href,\
-             values.comment_count,values.task_count,values.close_source_branch,\
-             values.updated_on,\
-             values.reviewers.display_name,values.reviewers.uuid,values.reviewers.role,values.reviewers.approved,values.reviewers.state,\
-             values.participants.display_name,values.participants.uuid,values.participants.role,values.participants.approved,values.participants.state,\
-             size,page,pagelen,next,previous";
-
-        let path_with_fields = format!(
+        // Include next/size/pagelen so pagination metadata survives the fields
+        // filter. uuid fields are required by the dashboard's identity matching
+        // and by reviewer add/remove round-trips; participant identity lives
+        // under `participants.user`.
+        let fields = format!(
+            "{PR_LIST_FIELDS},values.created_on,values.source.repository.full_name,\
+             size,page,pagelen,next,previous"
+        );
+        let path = format!(
             "/repositories/{workspace}/{slug}/pullrequests?\
-             fields={fields}&pagelen={pagelen}&sort={sort_prefix}{sort_field}{q_param}"
+             fields={fields}&pagelen={pagelen}&sort={sort_prefix}{sort_field}{state_param}{q_param}"
         );
 
-        let result: Result<super::Paginated<PullRequest>> = self
-            .send(reqwest::Method::GET, &path_with_fields, None)
-            .await;
-
-        match result {
-            Ok(page) => {
-                self.paginate_from(page, &path_with_fields, limit as usize)
-                    .await
-            }
-            Err(BitbucketError::BadRequest(_)) => {
-                // Fallback: retry without fields= and with smaller pagelen.
-                // Fetch page 1 once, then paginate from that page (no double-fetch).
-                let safe_pagelen = pagelen.min(50);
-                let path_no_fields = format!(
-                    "/repositories/{workspace}/{slug}/pullrequests?\
-                     pagelen={safe_pagelen}&sort={sort_prefix}{sort_field}{q_param}"
-                );
-                let page: super::Paginated<PullRequest> = self
-                    .send(reqwest::Method::GET, &path_no_fields, None)
-                    .await?;
-                self.paginate_from(page, &path_no_fields, limit as usize)
-                    .await
-            }
-            Err(e) => Err(e),
+        let client_side = |pr: &PullRequest| {
+            author
+                .as_ref()
+                .is_none_or(|f| !f.is_name() || pr.author.as_ref().is_some_and(|a| f.matches(a)))
+                && reviewer.as_ref().is_none_or(|f| {
+                    !f.is_name()
+                        || pr.reviewers.iter().any(|r| f.matches(r))
+                        || pr
+                            .participants
+                            .iter()
+                            .any(|p| p.role.eq_ignore_ascii_case("REVIEWER") && f.matches(p))
+                })
+        };
+        let needs_scan = author.as_ref().is_some_and(UserFilter::is_name)
+            || reviewer.as_ref().is_some_and(UserFilter::is_name);
+        if !needs_scan {
+            return self.fetch_paginated(&path, limit as usize).await;
         }
+        let (prs, exhausted) = self
+            .fetch_filtered(&path, limit as usize, MAX_NAME_FILTER_SCAN, client_side)
+            .await?;
+        if exhausted {
+            crate::log_warn!(
+                "stopped after scanning {MAX_NAME_FILTER_SCAN} pull requests for a name filter; \
+                 pass an account UUID ({{...}}) to filter server-side"
+            );
+        }
+        Ok(prs)
     }
 
     /// `GET /repositories/{ws}/{slug}/pullrequests/{id}`
@@ -618,12 +765,12 @@ impl BitbucketClient {
     pub async fn get_pr(&self, workspace: &str, slug: &str, id: u64) -> Result<PullRequest> {
         let path = format!(
             "/repositories/{workspace}/{slug}/pullrequests/{id}?\
-             fields=id,state,title,description,draft,\
-             source.branch.name,source.repository.full_name,source.repository.type,destination.branch.name,\
-             author.display_name,author.uuid,links.html.href,\
+             fields=id,state,title,description,draft,created_on,updated_on,\
+             source.branch.name,source.commit.hash,source.repository.full_name,source.repository.type,\
+             destination.branch.name,destination.commit.hash,\
+             author.display_name,author.uuid,author.nickname,links.html.href,\
              comment_count,task_count,close_source_branch,\
-             participants.display_name,participants.uuid,participants.role,participants.approved,participants.state,\
-             reviewers.display_name,reviewers.uuid,reviewers.role,reviewers.approved,reviewers.state"
+             {PARTICIPANT_FIELDS},{REVIEWER_FIELDS}"
         );
         self.send(reqwest::Method::GET, &path, None).await
     }
@@ -638,20 +785,22 @@ impl BitbucketClient {
         branch: &str,
     ) -> Result<Option<PullRequest>> {
         Ok(self
-            .prs_for_branch_inner(workspace, slug, branch, false, 1)
+            .prs_for_branch_inner(workspace, slug, branch, false, Some(1))
             .await?
             .into_iter()
             .next())
     }
 
-    /// Look up all open PRs whose source branch is `branch`.
+    /// Look up all open PRs whose source branch is `branch` in this
+    /// repository (pull requests from forks that reuse the branch name are
+    /// excluded).
     pub async fn prs_for_branch(
         &self,
         workspace: &str,
         slug: &str,
         branch: &str,
     ) -> Result<Vec<PullRequest>> {
-        self.prs_for_branch_inner(workspace, slug, branch, true, usize::MAX)
+        self.prs_for_branch_inner(workspace, slug, branch, true, None)
             .await
     }
 
@@ -661,22 +810,28 @@ impl BitbucketClient {
         slug: &str,
         branch: &str,
         include_reviewers: bool,
-        limit: usize,
+        limit: Option<usize>,
     ) -> Result<Vec<PullRequest>> {
-        let pagelen = limit.min(50);
+        // A single-PR lookup asks for one PR per page: one request in the
+        // common case, a few more only when fork PRs share the branch name.
+        let pagelen = limit.map_or(MAX_PR_PAGELEN as usize, |l| {
+            l.clamp(1, MAX_PR_PAGELEN as usize)
+        });
         let reviewer_fields = if include_reviewers {
-            ",values.participants.display_name,values.participants.uuid,values.participants.role,\
-             values.participants.approved,values.participants.state,\
-             values.reviewers.display_name,values.reviewers.uuid,values.reviewers.role,\
-             values.reviewers.approved,values.reviewers.state"
+            format!(
+                ",values.{},values.{}",
+                PARTICIPANT_FIELDS.replace(',', ",values."),
+                REVIEWER_FIELDS.replace(',', ",values.")
+            )
         } else {
-            ""
+            String::new()
         };
         let path = format!(
             "/repositories/{workspace}/{slug}/pullrequests?\
-             fields=values.id,values.state,values.title,\
-             values.source.branch.name,values.destination.branch.name,\
-             values.author.display_name,values.links.html.href,\
+             fields=values.id,values.state,values.title,values.draft,\
+             values.source.branch.name,values.source.commit.hash,values.source.repository.full_name,\
+             values.destination.branch.name,\
+             values.author.display_name,values.author.uuid,values.links.html.href,\
              values.comment_count,values.task_count,values.close_source_branch,\
              values.updated_on,values.created_on,values.description,\
              size,page,pagelen,next{reviewer_fields}&\
@@ -684,7 +839,16 @@ impl BitbucketClient {
              q=source.branch.name%3D%22{}%22+AND+state%3D%22OPEN%22",
             super::url_encode(branch),
         );
-        self.fetch_paginated(&path, limit).await
+        let full_name = format!("{workspace}/{slug}");
+        let (prs, _) = self
+            .fetch_filtered(
+                &path,
+                limit.unwrap_or(usize::MAX),
+                MAX_BRANCH_PR_SCAN,
+                |pr: &PullRequest| is_from_repository(pr, &full_name),
+            )
+            .await?;
+        Ok(prs)
     }
 
     /// `POST /repositories/{ws}/{slug}/pullrequests`
@@ -810,6 +974,13 @@ impl BitbucketClient {
     }
 
     /// `POST /repositories/{ws}/{slug}/pullrequests/{id}/merge`
+    ///
+    /// A synchronous merge answers with the merged pull request. A merge
+    /// queue, or a merge that outlives the server's synchronous window,
+    /// answers `202 Accepted` with no pull request in the body; the pull
+    /// request is then polled until it leaves `OPEN` or
+    /// [`MERGE_POLL_TIMEOUT`] elapses. Callers must check the returned
+    /// `state`: `OPEN` means the merge is accepted but still queued.
     pub async fn merge_pr(
         &self,
         workspace: &str,
@@ -818,14 +989,26 @@ impl BitbucketClient {
         body: Option<&MergePrRequest>,
     ) -> Result<PullRequest> {
         let path = format!("/repositories/{workspace}/{slug}/pullrequests/{id}/merge");
-        match body {
-            Some(b) => {
-                let raw = serde_json::to_string(b).map_err(|e| {
+        let raw = body
+            .map(|b| {
+                serde_json::to_string(b).map_err(|e| {
                     BitbucketError::Other(format!("failed to serialize merge request: {e}"))
-                })?;
-                self.send(reqwest::Method::POST, &path, Some(&raw)).await
+                })
+            })
+            .transpose()?;
+        let response: serde_json::Value = self
+            .send(reqwest::Method::POST, &path, raw.as_deref())
+            .await?;
+        if response.get("id").is_some() {
+            return Ok(serde_json::from_value(response)?);
+        }
+        let deadline = tokio::time::Instant::now() + MERGE_POLL_TIMEOUT;
+        loop {
+            let pr = self.get_pr(workspace, slug, id).await?;
+            if !pr.state.eq_ignore_ascii_case("OPEN") || tokio::time::Instant::now() >= deadline {
+                return Ok(pr);
             }
-            None => self.send(reqwest::Method::POST, &path, None).await,
+            tokio::time::sleep(MERGE_POLL_INTERVAL).await;
         }
     }
 
@@ -850,14 +1033,13 @@ impl BitbucketClient {
     }
 
     /// `GET /repositories/{ws}/{slug}/pullrequests/{id}/diff`
-    pub async fn pr_diff(&self, workspace: &str, slug: &str, id: u64) -> Result<String> {
+    ///
+    /// Raw bytes: a diff embeds file contents in whatever encoding the files
+    /// use, so it is not necessarily UTF-8 (see [`crate::diff::decode_raw`]).
+    pub async fn pr_diff(&self, workspace: &str, slug: &str, id: u64) -> Result<Vec<u8>> {
         let path = format!("/repositories/{workspace}/{slug}/pullrequests/{id}/diff");
-        self.send_raw(
-            reqwest::Method::GET,
-            &path,
-            "application/x-diff, text/plain",
-        )
-        .await
+        self.send_raw_bytes(&path, "application/x-diff, text/plain")
+            .await
     }
 
     /// `GET /repositories/{ws}/{slug}/pullrequests/{id}/diffstat`
@@ -882,17 +1064,19 @@ impl BitbucketClient {
     }
 
     /// `GET /repositories/{ws}/{slug}/pullrequests/{id}/patch`
-    pub async fn pr_patch(&self, workspace: &str, slug: &str, id: u64) -> Result<String> {
+    ///
+    /// Raw bytes, like [`Self::pr_diff`]: `git am` needs them unchanged.
+    pub async fn pr_patch(&self, workspace: &str, slug: &str, id: u64) -> Result<Vec<u8>> {
         let path = format!("/repositories/{workspace}/{slug}/pullrequests/{id}/patch");
-        self.send_raw(
-            reqwest::Method::GET,
-            &path,
-            "application/x-patch, text/plain",
-        )
-        .await
+        self.send_raw_bytes(&path, "application/x-patch, text/plain")
+            .await
     }
 
-    /// `POST /repositories/{ws}/{slug}/pullrequests/{id}/approve`
+    /// `POST /repositories/{ws}/{slug}/pullrequests/{id}/approve` plus a comment.
+    ///
+    /// Approves first: the approval is the primary action, and posting the
+    /// comment first left an orphan comment (duplicated on every retry)
+    /// whenever the approval was then refused.
     pub async fn approve_pr_with_comment(
         &self,
         workspace: &str,
@@ -900,9 +1084,14 @@ impl BitbucketClient {
         id: u64,
         message: &str,
     ) -> Result<()> {
-        self.comment_pr(workspace, slug, id, message, None).await?;
         self.approve_pr(workspace, slug, id).await?;
-        Ok(())
+        self.comment_pr(workspace, slug, id, message, None)
+            .await
+            .map_err(|e| {
+                BitbucketError::Other(format!(
+                    "PR #{id} was approved, but posting the comment failed: {e}"
+                ))
+            })
     }
 
     /// `GET /repositories/{ws}/{slug}/pullrequests/{id}/comments`
@@ -996,6 +1185,134 @@ impl BitbucketClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The real API shape: reviewers are accounts, participants nest the
+    /// account under `user`.
+    fn real_shape_pr() -> PullRequest {
+        serde_json::from_value(serde_json::json!({
+            "id": 7,
+            "source": {"branch": {"name": "feat"}},
+            "destination": {"branch": {"name": "main"}},
+            "author": {"display_name": "Alice", "uuid": "{aaaaaaaa-0000-0000-0000-000000000001}"},
+            "reviewers": [
+                {"display_name": "Bob", "uuid": "{bbbbbbbb-0000-0000-0000-000000000002}"},
+                {"display_name": "Carol", "uuid": "{cccccccc-0000-0000-0000-000000000003}"}
+            ],
+            "participants": [
+                {"user": {"display_name": "Bob", "uuid": "{bbbbbbbb-0000-0000-0000-000000000002}"},
+                 "role": "REVIEWER", "approved": true, "state": "approved"},
+                {"user": {"display_name": "Carol", "uuid": "{cccccccc-0000-0000-0000-000000000003}"},
+                 "role": "REVIEWER", "approved": false, "state": null},
+                {"user": {"uuid": "{dddddddd-0000-0000-0000-000000000004}"},
+                 "role": "PARTICIPANT", "approved": false, "state": "changes_requested"}
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn reviewer_summaries_merge_nested_participant_identity() {
+        let summaries = real_shape_pr().reviewer_summaries();
+        assert_eq!(summaries.len(), 3, "{summaries:?}");
+        let bob = summaries.iter().find(|r| r.display_name == "Bob").unwrap();
+        assert!(bob.approved && !bob.pending);
+        let carol = summaries
+            .iter()
+            .find(|r| r.display_name == "Carol")
+            .unwrap();
+        assert!(carol.pending && !carol.approved);
+        // A participant whose user object lacks a name keeps its identity.
+        let dave = summaries
+            .iter()
+            .find(|r| r.uuid.as_deref() == Some("{dddddddd-0000-0000-0000-000000000004}"))
+            .unwrap();
+        assert!(dave.changes_requested);
+        assert!(summaries
+            .iter()
+            .all(|r| r.display_name != "(reviewer)" || r.uuid.is_some()));
+    }
+
+    #[test]
+    fn same_person_uuid_is_decisive_over_equal_names() {
+        let a = Participant {
+            display_name: "John Smith".into(),
+            uuid: Some("{11111111-0000-0000-0000-000000000000}".into()),
+            ..Default::default()
+        };
+        let b = Participant {
+            display_name: "John Smith".into(),
+            uuid: Some("{22222222-0000-0000-0000-000000000000}".into()),
+            ..Default::default()
+        };
+        assert!(!a.same_person(&b));
+        let unbraced = Participant {
+            uuid: Some("11111111-0000-0000-0000-000000000000".into()),
+            ..Default::default()
+        };
+        assert!(a.same_person(&unbraced));
+    }
+
+    #[test]
+    fn user_filters_choose_server_or_client_side() {
+        let uuid = UserFilter::parse("--author", "11111111-2222-3333-4444-555555555555").unwrap();
+        assert_eq!(
+            uuid.server_clause("author").unwrap(),
+            "author.uuid%3D%22%7B11111111-2222-3333-4444-555555555555%7D%22"
+        );
+        let account =
+            UserFilter::parse("--author", "557058:0e3a1b2c-1111-2222-3333-444455556666").unwrap();
+        assert!(account
+            .server_clause("author")
+            .unwrap()
+            .starts_with("author.account_id"));
+        assert!(matches!(
+            UserFilter::parse("--author", "5b10ac8d82e05b22cc7d4ef5").unwrap(),
+            UserFilter::AccountId(_)
+        ));
+        let name = UserFilter::parse("--reviewer", "Bob").unwrap();
+        assert!(name.is_name() && name.server_clause("reviewers").is_none());
+        let pr = real_shape_pr();
+        assert!(
+            pr.participants.iter().any(|p| name.matches(p)),
+            "nested user name matches"
+        );
+        assert!(UserFilter::parse("--author", "a\"b").is_err());
+        assert!(UserFilter::parse("--author", "  ").is_err());
+    }
+
+    #[test]
+    fn fork_prs_are_not_from_this_repository() {
+        let mut pr = real_shape_pr();
+        assert!(
+            is_from_repository(&pr, "ws/repo"),
+            "missing source repo is kept"
+        );
+        pr.source.repository = Some(RepoRef {
+            full_name: "someone/fork".into(),
+            name: "fork".into(),
+            kind: "repository".into(),
+            uuid: None,
+        });
+        assert!(!is_from_repository(&pr, "ws/repo"));
+        pr.source.repository.as_mut().unwrap().full_name = "WS/Repo".into();
+        assert!(is_from_repository(&pr, "ws/repo"));
+    }
+
+    #[test]
+    fn links_self_and_conflict_scenario_deserialize() {
+        let links: Links = serde_json::from_value(serde_json::json!({
+            "html": {"href": "h"}, "self": {"href": "s"}
+        }))
+        .unwrap();
+        assert_eq!(links.self_.unwrap().href.as_deref(), Some("s"));
+        let conflict: PullRequestConflict = serde_json::from_value(serde_json::json!({
+            "type": "pullrequest_file_conflict", "path": "a.rs",
+            "scenario": "content", "message": "both modified"
+        }))
+        .unwrap();
+        assert_eq!(conflict.conflict_type.as_deref(), Some("content"));
+        assert_eq!(conflict.message.as_deref(), Some("both modified"));
+    }
 
     #[test]
     fn pr_state_parse_valid() {

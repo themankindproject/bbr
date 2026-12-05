@@ -113,43 +113,6 @@ async fn test_webhooks_crud() {
     assert!(delete_res.is_ok());
 }
 
-// ---- ISSUE TRACKER --------------------------------------------------------
-
-#[tokio::test]
-async fn test_issue_tracker() {
-    let server = MockServer::start().await;
-
-    // Mock list issues
-    Mock::given(method("GET"))
-        .and(path("/repositories/sdadev/bvrm/issues"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "values": [{
-                "id": 1,
-                "title": "A test issue",
-                "state": "new",
-                "kind": "bug",
-                "priority": "major",
-                "comment_count": 0,
-                "votes": 0,
-                "watches": 0,
-                "links": { "html": { "href": "https://bitbucket.org/sdadev/bvrm/issues/1" } }
-            }]
-        })))
-        .mount(&server)
-        .await;
-
-    let c = client(&server.uri()).await;
-
-    let issues = c
-        .list_issues("sdadev", "bvrm", 10, None, None, None, None, None)
-        .await
-        .unwrap();
-    assert_eq!(issues.len(), 1);
-    assert_eq!(issues[0].id, 1);
-    assert_eq!(issues[0].title, "A test issue");
-    assert_eq!(issues[0].state, "new");
-}
-
 // ---- SOURCE BROWSER -------------------------------------------------------
 
 #[tokio::test]

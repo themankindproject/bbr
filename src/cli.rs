@@ -54,8 +54,17 @@ pub struct GlobalArgs {
     #[arg(long, global = true, action = ArgAction::SetTrue)]
     pub no_pager: bool,
 
-    /// Suppress non-essential output (for scripting).
-    #[arg(short, long, global = true, action = ArgAction::SetTrue)]
+    /// Suppress non-essential output: spinners, log lines and the update notice (for scripting).
+    #[arg(
+        short,
+        long,
+        global = true,
+        action = ArgAction::SetTrue,
+        env = "BBR_QUIET",
+        // `BBR_QUIET=1` must work: the default bool parser for a flag only
+        // accepts the literals `true`/`false` and would reject it outright.
+        value_parser = clap::builder::FalseyValueParser::new()
+    )]
     pub quiet: bool,
 
     /// When to use color: auto (default), always, or never.
@@ -111,8 +120,8 @@ pub enum Command {
         /// Compact single-line output.
         #[arg(long)]
         short: bool,
-        /// Export format (slack|markdown).
-        #[arg(long, value_parser = ["slack", "markdown"])]
+        /// Export format (slack|markdown). Cannot be combined with --watch or --short.
+        #[arg(long, value_parser = ["slack", "markdown"], conflicts_with_all = ["watch", "short"])]
         export: Option<String>,
     },
     /// Pull request operations.
@@ -203,16 +212,21 @@ pub enum Command {
         #[command(subcommand)]
         action: DeployAction,
     },
-    /// Manage repository issues.
+    /// Removed: Bitbucket Cloud shut down its issue tracker on 2026-08-20 (use Jira).
+    #[command(hide = true)]
     Issue {
         #[command(subcommand)]
         action: IssueAction,
     },
     /// Search code across the workspace.
+    ///
+    /// Needs an Atlassian API token with the read:repository:bitbucket and
+    /// read:workspace:bitbucket scopes (or a workspace/project/repository access
+    /// token); app passwords and API keys are rejected with 403.
     Search {
-        /// Search query.
+        /// Search term (lexical, at most 1024 characters).
         query: String,
-        /// Limit search to a specific repository.
+        /// Limit search to a repository slug, or a `*`/`?` pattern such as `svc-*`.
         #[arg(long)]
         repo: Option<String>,
         /// Max results.
@@ -223,7 +237,7 @@ pub enum Command {
     },
     /// Print JSON schema for a command's --json output.
     Schema {
-        /// Name of the model schema to print (e.g. status, pr, ci, repo, webhook, src, issue).
+        /// Name of the model schema to print (e.g. status, pr, ci, repo, webhook, src).
         model: Option<String>,
         #[command(flatten)]
         g: GlobalArgs,
@@ -266,8 +280,9 @@ pub enum Command {
 pub enum WorkspaceAction {
     /// List workspaces you have access to.
     List {
-        /// Filter by role (member, contributor, admin).
-        #[arg(long, value_parser = ["member", "contributor", "admin"])]
+        /// Only list workspaces you administer. Bitbucket reports just whether you
+        /// are an administrator of each workspace, so `admin` is the only role.
+        #[arg(long, value_parser = ["admin"])]
         role: Option<String>,
         /// Max results.
         #[arg(long, default_value_t = 25, value_parser = parse_limit)]
@@ -371,11 +386,19 @@ pub enum PrAction {
         state: String,
         #[arg(long, help = "max results to return", default_value_t = 25, value_parser = parse_limit)]
         limit: u32,
-        #[arg(long, help = "filter by author display name")]
+        #[arg(
+            long,
+            help = "filter by author: account UUID ({...}) or Atlassian account id (server-side), \
+                    or display name/nickname (matched client-side, case-insensitive)"
+        )]
         author: Option<String>,
         #[arg(long, help = "filter by source branch name")]
         source_branch: Option<String>,
-        #[arg(long, help = "filter by reviewer display name")]
+        #[arg(
+            long,
+            help = "filter by reviewer: account UUID ({...}) or Atlassian account id (server-side), \
+                    or display name/nickname (matched client-side, case-insensitive)"
+        )]
         reviewer: Option<String>,
         #[arg(
             long,
@@ -443,7 +466,10 @@ pub enum PrAction {
         close_source_branch: bool,
         #[arg(long, help = "create as draft")]
         draft: bool,
-        #[arg(long, help = "reviewer username or UUID (repeatable)")]
+        #[arg(
+            long,
+            help = "reviewer account UUID ({...}) or Atlassian account id (repeatable); usernames are not accepted"
+        )]
         reviewer: Vec<String>,
         /// Push the source branch to origin before creating the PR.
         ///
@@ -546,7 +572,7 @@ pub enum PrAction {
     AddReviewer {
         /// Pull request ID.
         id: u64,
-        /// Username or account UUID.
+        /// Account UUID ({...}) or Atlassian account id. Usernames are not accepted.
         user: String,
         #[command(flatten)]
         g: GlobalArgs,
@@ -555,7 +581,7 @@ pub enum PrAction {
     RemoveReviewer {
         /// Pull request ID.
         id: u64,
-        /// Username or account UUID.
+        /// Account UUID ({...}) or Atlassian account id. Usernames are not accepted.
         user: String,
         #[command(flatten)]
         g: GlobalArgs,
@@ -647,22 +673,30 @@ pub enum PrAction {
         /// Show only file paths (like `git diff --name-only`).
         #[arg(long, conflicts_with_all = ["raw", "side_by_side", "name_status"])]
         name_only: bool,
-        /// Show status letter + path (like `git diff --name-status`).
+        /// Show status letter + path (like `git diff --name-status`):
+        /// tab-separated, `R<TAB>old<TAB>new` for renames (no similarity score).
         #[arg(long, conflicts_with_all = ["raw", "side_by_side", "name_only"])]
         name_status: bool,
         /// Wrap long lines at terminal width instead of truncating them.
+        /// In `--side-by-side` a wrapped line drops its word-level highlight.
         #[arg(long, conflicts_with = "raw")]
         wrap: bool,
         /// Show only these files: 1-based index from the file list (e.g. `3`
-        /// or `1-5,9`) and/or pathspec globs. Repeatable / comma-separated.
+        /// or `1-5,9`) and/or pathspec globs. Repeatable / comma-separated:
+        /// values are split on commas, so a glob cannot contain one (use
+        /// `-- PATH` for that).
         ///
         /// Examples: `bbr pr diff --file 3`, `bbr pr diff --file 1-4`,
         /// `bbr pr diff --file "src/api/*.rs"`
         #[arg(long, value_name = "SEL", value_delimiter = ',')]
         file: Vec<String>,
-        /// Limit the diff to these pathspecs (pass after `--`).
+        /// Limit the diff to these pathspecs (pass after `--`). `.` matches
+        /// everything, `**/` matches any number of directories, and
+        /// `:!PAT` / `:^PAT` / `:(exclude)PAT` exclude files; other `:`
+        /// magic is rejected.
         ///
-        /// Examples: `bbr pr diff 12 -- src/`, `bbr pr diff -- "*.rs"`
+        /// Examples: `bbr pr diff 12 -- src/`, `bbr pr diff -- "*.rs"`,
+        /// `bbr pr diff -- . ':!*.lock'`
         #[arg(last = true, value_name = "PATH")]
         paths: Vec<String>,
         #[command(flatten)]
@@ -791,8 +825,15 @@ pub enum CiAction {
         #[arg(long, help = "stream step logs in real-time while watching")]
         logs: bool,
         /// Notify when the pipeline reaches a terminal state.
-        /// BACKEND: `bell` (default, no value), `desktop`, or `command=<cmd>`.
-        #[arg(long, value_name = "BACKEND", num_args = 0..=1)]
+        /// BACKEND: `bell` (default, no value), `desktop`, or `command=<cmd>`
+        /// (`%m` = the message; not on Windows). Write `--notify=<backend>`
+        /// when a positional argument follows.
+        #[arg(
+            long,
+            value_name = "BACKEND",
+            num_args = 0..=1,
+            default_missing_value = "bell"
+        )]
         notify: Option<String>,
         /// Prefix streamed log lines with line numbers (with --logs).
         #[arg(long)]
@@ -820,13 +861,21 @@ pub enum CiAction {
         branch: Option<String>,
         #[arg(long, help = "poll interval in seconds", default_value_t = 3)]
         interval: u64,
-        /// Follow mode: keep polling even after the step reaches a terminal
-        /// state (logs may still be flushing).
+        /// Follow mode: after the step reaches a terminal state, poll up to 3
+        /// more times (stopping at the first poll with no new output) to catch
+        /// logs that are still flushing.
         #[arg(long)]
         follow: bool,
         /// Notify when the step reaches a terminal state.
-        /// BACKEND: `bell` (default, no value), `desktop`, or `command=<cmd>`.
-        #[arg(long, value_name = "BACKEND", num_args = 0..=1)]
+        /// BACKEND: `bell` (default, no value), `desktop`, or `command=<cmd>`
+        /// (`%m` = the message; not on Windows). Write `--notify=<backend>`
+        /// when a step name follows.
+        #[arg(
+            long,
+            value_name = "BACKEND",
+            num_args = 0..=1,
+            default_missing_value = "bell"
+        )]
         notify: Option<String>,
         /// Auto-advance to the next step when the current one finishes,
         /// following the whole pipeline.
@@ -975,28 +1024,35 @@ pub enum RepoAction {
     },
     /// List recent commits.
     Commits {
-        #[arg(long, help = "branch name (default: current branch)")]
+        #[arg(
+            long,
+            help = "branch name (default: the checked-out git branch when it can be \
+                    determined, otherwise commits from all branches)"
+        )]
         branch: Option<String>,
         #[arg(long, help = "max results", default_value_t = 20, value_parser = parse_limit)]
         limit: u32,
         #[command(flatten)]
         g: GlobalArgs,
     },
-    /// Create a new repository.
+    /// Create a new repository (private unless --public is given).
     Create {
         /// Repository slug (name).
         slug: String,
-        /// Set the repository to private.
-        #[arg(long)]
+        /// Create a private repository (the default; accepted for explicitness).
+        #[arg(long, conflicts_with = "public")]
         private: bool,
+        /// Create a public repository (repositories are private by default).
+        #[arg(long)]
+        public: bool,
         /// Repository description.
         #[arg(long)]
         description: Option<String>,
         /// Primary language.
         #[arg(long)]
         language: Option<String>,
-        /// Enable the issue tracker.
-        #[arg(long)]
+        /// Removed: the Bitbucket issue tracker no longer exists (always an error).
+        #[arg(long, hide = true)]
         enable_issues: bool,
         #[command(flatten)]
         g: GlobalArgs,
@@ -1071,16 +1127,16 @@ pub enum DefaultReviewersAction {
         #[command(flatten)]
         g: GlobalArgs,
     },
-    /// Add a default reviewer (username or UUID).
+    /// Add a default reviewer (account UUID or Atlassian account id).
     Add {
-        /// Username or account UUID.
+        /// Account UUID ({...}) or Atlassian account id. Usernames are not accepted.
         user: String,
         #[command(flatten)]
         g: GlobalArgs,
     },
-    /// Remove a default reviewer (username or UUID).
+    /// Remove a default reviewer (account UUID or Atlassian account id).
     Remove {
-        /// Username or account UUID.
+        /// Account UUID ({...}) or Atlassian account id. Usernames are not accepted.
         user: String,
         /// Skip confirmation prompt.
         #[arg(long, short)]
@@ -1116,7 +1172,8 @@ pub enum BatchAction {
         #[arg(long)]
         max: Option<usize>,
         /// Minimum approvals required before a PR qualifies for auto-merge
-        /// (default 1). Counts reviewers first, falling back to participants.
+        /// (default 1). Counts distinct approving reviewers and participants;
+        /// the author's own approval does not count.
         #[arg(long, default_value_t = 1)]
         min_approvals: u32,
     },
@@ -1419,13 +1476,16 @@ pub enum DeployAction {
         /// Poll interval in seconds (with --wait).
         #[arg(long, default_value_t = 5)]
         interval: u64,
-        /// Give up after this many seconds (with --wait).
+        /// Give up after this many seconds, 0 for no limit (with --wait). A
+        /// timeout exits 1.
         #[arg(long, default_value_t = 600)]
         wait_timeout: u64,
         #[command(flatten)]
         g: GlobalArgs,
     },
-    /// Trigger a deployment.
+    /// Not available: Bitbucket's API cannot start a deployment (use
+    /// `bbr ci trigger`). Kept so scripts get an explanation.
+    #[command(hide = true)]
     Trigger {
         /// The environment UUID.
         env_uuid: String,
@@ -1444,8 +1504,9 @@ pub enum DeployAction {
         #[command(flatten)]
         g: GlobalArgs,
     },
-    /// Roll back an environment to a previous deployment (re-deploys that
-    /// deployment's commit as a new change).
+    /// Not available: Bitbucket's API cannot start a deployment (use
+    /// `bbr ci trigger`). Kept so scripts get an explanation.
+    #[command(hide = true)]
     Rollback {
         /// The environment UUID.
         env_uuid: String,
@@ -1584,13 +1645,15 @@ pub enum CiSchedulesAction {
     },
     /// Create a pipeline schedule.
     Create {
-        /// Cron expression (e.g. "0 2 * * *").
+        /// Quartz cron expression with 7 fields (second minute hour
+        /// day-of-month month day-of-week year), e.g. "0 0 12 * * ? *" for
+        /// every day at 12:00 UTC.
         #[arg(long)]
         cron: String,
         /// Branch to run the schedule on.
         #[arg(long)]
         branch: String,
-        /// Pipeline selector name (optional).
+        /// Name of a custom pipeline to run (default: the branch's own pipeline).
         #[arg(long)]
         pipeline: Option<String>,
         /// Whether the schedule is enabled. Pass `--enabled=false` to create
@@ -1607,12 +1670,13 @@ pub enum CiSchedulesAction {
         #[command(flatten)]
         g: GlobalArgs,
     },
-    /// Update a pipeline schedule.
+    /// Enable or disable a pipeline schedule.
     Update {
         /// Schedule UUID.
         uuid: String,
-        /// New cron expression.
-        #[arg(long)]
+        /// Not supported: Bitbucket only lets a schedule be enabled or
+        /// disabled. Delete and recreate it to change the cron expression.
+        #[arg(long, hide = true)]
         cron: Option<String>,
         /// Enable or disable the schedule.
         #[arg(long)]
@@ -1642,6 +1706,9 @@ pub enum CiSchedulesAction {
     },
 }
 
+/// Parsed only so `bbr issue ...` fails with an explanation instead of a usage
+/// error: the issue tracker no longer exists, so every subcommand is rejected
+/// before any request is made.
 #[derive(Debug, Subcommand)]
 pub enum IssueAction {
     /// List issues in the repository.
@@ -1849,6 +1916,11 @@ pub fn run(cli: Cli, rt: &tokio::runtime::Runtime) -> ExitCode {
     if cli.global.no_unicode {
         crate::output::theme::Theme::set_unicode_override(false);
     }
+
+    // Point the `colored` crate at the decision made above (flags, then
+    // CLICOLOR_FORCE / NO_COLOR / CLICOLOR, then TTY). It keeps its own global
+    // switch, which would otherwise ignore `--color always` on a pipe.
+    crate::output::theme::Theme::apply_color_policy();
 
     // Remember the JSON flag before `cli` is moved into dispatch().
     let json = cli.global.json;

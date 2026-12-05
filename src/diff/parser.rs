@@ -73,31 +73,53 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
-/// Parse `diff --git a/<old> b/<new>` paths, including quoted paths with spaces.
+/// Parse the paths from a `diff --git` header line.
 ///
-/// Git quotes a path (C-style) when it contains spaces or special characters;
-/// when either path is quoted, both usually are. Unquoted paths never contain
-/// spaces, so the separator is the first ` b/` after `a/`.
+/// Git quotes each side independently (C-style, and only for control
+/// characters, `"`, `\`, and non-ASCII bytes; never for spaces), so any mix of
+/// quoted and unquoted sides occurs, e.g.
+/// `diff --git "a/r\303\251sum\303\251.txt" b/resume.txt`. Each side is parsed on its
+/// own. When both sides are unquoted and may contain spaces the split is
+/// ambiguous; a non-rename header repeats one path on both sides, so the split
+/// whose halves are equal wins. Renames between names with spaces are resolved
+/// by the `rename from`/`rename to` lines, which take precedence over this
+/// header (see `DiffFileBuilder::resolved`).
 pub fn parse_diff_git_paths(line: &str) -> (String, String) {
-    let rest = line.strip_prefix("diff --git ").unwrap_or(line).trim();
+    let rest = line
+        .strip_prefix("diff --git ")
+        .unwrap_or(line)
+        .trim_end_matches(['\r', '\n'])
+        .trim_start();
     if rest.is_empty() {
         return ("unknown".into(), "unknown".into());
     }
 
-    if let Some((old, new)) = parse_two_quoted_paths(rest) {
-        return (strip_ab_prefix(&old), strip_ab_prefix(&new));
-    }
-
-    // Unquoted: "a/<old> b/<new>" — separator is " b/" (space + b + /).
-    if let Some(after_a) = rest.strip_prefix("a/") {
-        if let Some(idx) = after_a.find(" b/") {
-            let old = &after_a[..idx];
-            // `idx + 3` skips the separator and the `b/` prefix, so this is
-            // already the new path. Stripping `b/` again corrupted a real
-            // directory named `b/` (`a/x b/b/y` became `y`).
-            let new_path = &after_a[idx + 3..];
-            return (old.to_string(), new_path.to_string());
-        }
+    let sides = if rest.starts_with('"') {
+        parse_one_quoted(rest).map(|(first, tail)| {
+            let tail = tail.trim_start();
+            let second = match parse_one_quoted(tail) {
+                Some((second, _)) => second,
+                None => tail.to_string(),
+            };
+            (
+                strip_side_prefix(&first, "a/"),
+                strip_side_prefix(&second, "b/"),
+            )
+        })
+    } else if let Some(idx) = rest.find(" \"") {
+        // Unquoted first path, quoted second: an unquoted path never contains
+        // `"`, so the first ` "` starts the second token.
+        parse_one_quoted(&rest[idx + 1..]).map(|(second, _)| {
+            (
+                strip_side_prefix(&rest[..idx], "a/"),
+                strip_side_prefix(&second, "b/"),
+            )
+        })
+    } else {
+        split_unquoted_sides(rest)
+    };
+    if let Some(sides) = sides {
+        return sides;
     }
 
     // Fallback: first whitespace split (legacy / unusual)
@@ -108,20 +130,36 @@ pub fn parse_diff_git_paths(line: &str) -> (String, String) {
     (p.clone(), p)
 }
 
+/// Split `a/<old> b/<new>` when neither side is quoted. Unquoted paths may
+/// contain spaces (even ` b/`), so every ` b/` is a candidate separator and
+/// the candidate with equal halves wins; otherwise the first candidate.
+fn split_unquoted_sides(rest: &str) -> Option<(String, String)> {
+    let after_a = rest.strip_prefix("a/")?;
+    let mut first = None;
+    for (idx, _) in after_a.match_indices(" b/") {
+        // `idx + 3` skips the separator and the `b/` prefix, so this is
+        // already the new path. Stripping `b/` again corrupted a real
+        // directory named `b/` (`a/x b/b/y` became `y`).
+        let old = &after_a[..idx];
+        let new = &after_a[idx + 3..];
+        if old == new {
+            return Some((old.to_string(), new.to_string()));
+        }
+        first.get_or_insert((old, new));
+    }
+    first.map(|(old, new)| (old.to_string(), new.to_string()))
+}
+
+fn strip_side_prefix(path: &str, prefix: &str) -> String {
+    path.strip_prefix(prefix).unwrap_or(path).to_string()
+}
+
 fn strip_ab_prefix(path: &str) -> String {
     let path = path.trim().trim_matches('"');
     path.strip_prefix("a/")
         .or_else(|| path.strip_prefix("b/"))
         .unwrap_or(path)
         .to_string()
-}
-
-/// Parse two adjacent C-style quoted strings: `"a/foo bar" "b/foo bar"`.
-fn parse_two_quoted_paths(s: &str) -> Option<(String, String)> {
-    let (first, rest) = parse_one_quoted(s)?;
-    let rest = rest.trim_start();
-    let (second, _) = parse_one_quoted(rest)?;
-    Some((first, second))
 }
 
 /// Parse a leading `"..."` C-style string; return (unescaped, remainder).
@@ -194,32 +232,81 @@ fn unescape_byte(bytes: &[u8], i: usize) -> Option<(u8, usize)> {
     }
 }
 
-/// Decode a path that git may have C-quoted (`"a/caf\303\251.txt"`).
-/// Unquoted input is returned unchanged.
-fn unquote_path(s: &str) -> String {
-    let s = s.trim();
-    match parse_one_quoted(s) {
-        Some((path, rest)) if rest.trim().is_empty() => path,
-        _ => s.to_string(),
+/// Decode the path operand of a `---`/`+++`/`rename`/`copy` line.
+///
+/// Quoted operands are C-unquoted. An unquoted `---`/`+++` operand ends at the
+/// first tab (`tab_terminated`): git appends a tab to names containing spaces,
+/// and other unified-diff producers put a timestamp after it.
+fn decode_path_operand(s: &str, tab_terminated: bool) -> String {
+    if let Some((path, _)) = parse_one_quoted(s) {
+        return path;
     }
+    let s = if tab_terminated {
+        s.split('\t').next().unwrap_or(s)
+    } else {
+        s
+    };
+    s.trim_end_matches('\r').to_string()
 }
 
-/// Filter a raw unified diff to file hunks matching `pathspecs`.
+/// Split a raw diff into per-file chunks at `diff --git` lines.
+///
+/// Chunks are slices of `raw`, so concatenating a subset re-emits those files
+/// byte for byte (CRLF content, mode lines and index lines included). Text
+/// before the first `diff --git` line is dropped.
+pub fn split_raw_files(raw: &str) -> Vec<&str> {
+    let mut starts: Vec<usize> = Vec::new();
+    let mut pos = 0;
+    for segment in raw.split_inclusive('\n') {
+        if segment.starts_with("diff --git ") {
+            starts.push(pos);
+        }
+        pos += segment.len();
+    }
+    starts
+        .iter()
+        .enumerate()
+        .map(|(i, &start)| {
+            let end = starts.get(i + 1).copied().unwrap_or(raw.len());
+            &raw[start..end]
+        })
+        .collect()
+}
+
+/// Resolved `(old_path, new_path)` of one chunk from [`split_raw_files`],
+/// read from its header lines only. Uses the same rules as [`parse`], so
+/// pathspec filtering and rendering always agree on a file's paths.
+fn section_paths(section: &str) -> (String, String) {
+    let mut lines = section.lines();
+    let mut builder = DiffFileBuilder::new(lines.next().unwrap_or(""));
+    for line in lines {
+        if line.starts_with("@@ ") {
+            break;
+        }
+        if line.starts_with("--- ") || line.starts_with("+++ ") {
+            builder.set_paths(line);
+        } else {
+            builder.apply_meta_line(line);
+        }
+    }
+    let (_, old, new) = builder.resolved();
+    (old, new)
+}
+
+/// Filter a raw unified diff to the files matching `pathspecs`.
+///
+/// The selected files are copied from `raw` verbatim: line endings (CRLF
+/// content included) are never rewritten, so the result still feeds
+/// `git apply`.
 pub fn filter_raw_diff(raw: &str, pathspecs: &[String]) -> String {
     if pathspecs.is_empty() {
         return raw.to_string();
     }
     let mut out = String::new();
-    let mut keep = false;
-    for line in raw.lines() {
-        if line.starts_with("diff --git ") {
-            let (old, new) = parse_diff_git_paths(line);
-            keep = crate::diff::pathspec::matches_any(pathspecs, &old)
-                || crate::diff::pathspec::matches_any(pathspecs, &new);
-        }
-        if keep {
-            out.push_str(line);
-            out.push('\n');
+    for section in split_raw_files(raw) {
+        let (old, new) = section_paths(section);
+        if crate::diff::pathspec::matches_file(pathspecs, &old, &new) {
+            out.push_str(section);
         }
     }
     out
@@ -259,8 +346,8 @@ pub fn parse(raw: &str) -> Vec<DiffFile> {
             continue;
         }
 
-        // File mode / index / new-file / deleted-file / rename-from / rename-to lines
-        // We skip these but they indicate file status
+        // File mode / index / new-file / deleted-file / rename / copy lines:
+        // not rendered, but they decide the file's status and paths.
         if let Some(ref mut file) = current_file {
             // Inside a hunk, `--- ` / `+++ ` can be real content: a deletion
             // of a line beginning `-- ` becomes `--- …`. Treat the line as a
@@ -281,28 +368,7 @@ pub fn parse(raw: &str) -> Vec<DiffFile> {
                 file.set_paths(line);
                 continue;
             }
-            if let Some(ctx) = rename_context(line) {
-                file.set_rename(ctx);
-                continue;
-            }
-            if line.starts_with("new file mode ") {
-                file.status = FileStatus::Added;
-                continue;
-            }
-            if line.starts_with("deleted file mode ") {
-                file.status = FileStatus::Deleted;
-                continue;
-            }
-            if line.starts_with("old mode ") || line.starts_with("new mode ") {
-                file.mode_changed = true;
-                continue;
-            }
-            if let Some((old_blob, new_blob)) = parse_index_hashes(line) {
-                file.old_blob = Some(old_blob.to_string());
-                file.new_blob = Some(new_blob.to_string());
-                continue;
-            }
-            if line.starts_with("index ") || line.starts_with("similarity index ") {
+            if file.apply_meta_line(line) {
                 continue;
             }
         } else {
@@ -345,8 +411,17 @@ pub fn parse(raw: &str) -> Vec<DiffFile> {
             }
         }
 
-        if current_hunk.is_some() && line.is_empty() {
-            continue;
+        // A bare empty line inside a hunk. Whitespace-stripping tools (mail
+        // clients, chat relays, some editors) turn the blank context line ` `
+        // into ``. While the hunk still expects both old and new lines it can
+        // only be that context line; dropping it would shift every later
+        // line number.
+        if line.is_empty() {
+            if let Some(hunk) = current_hunk.as_mut() {
+                if hunk.expects_old() && hunk.expects_new() {
+                    hunk.add_line(" ");
+                }
+            }
         }
     }
 
@@ -568,14 +643,17 @@ fn sanitize_terminal_escapes(s: &str) -> String {
     out
 }
 
-/// Check if a line is `rename from` or `rename to`.
-fn rename_context(line: &str) -> Option<RenameCtx> {
-    line.strip_prefix("rename from ")
-        .map(|path| RenameCtx::From(unquote_path(path)))
-        .or_else(|| {
-            line.strip_prefix("rename to ")
-                .map(|path| RenameCtx::To(unquote_path(path)))
-        })
+/// Parse a `rename from|to` / `copy from|to` line.
+fn path_context(line: &str) -> Option<PathCtx> {
+    let operand = |prefix: &str| {
+        line.strip_prefix(prefix)
+            .map(|path| decode_path_operand(path, false))
+    };
+    operand("rename from ")
+        .map(PathCtx::RenameFrom)
+        .or_else(|| operand("rename to ").map(PathCtx::RenameTo))
+        .or_else(|| operand("copy from ").map(PathCtx::CopyFrom))
+        .or_else(|| operand("copy to ").map(PathCtx::CopyTo))
 }
 
 /// Parse the blob hashes from `index <old>..<new>[ mode]`.
@@ -593,21 +671,45 @@ fn is_empty_blob(hash: &str) -> bool {
     hash.starts_with("e69de29") || hash.starts_with("473a0f4c")
 }
 
-enum RenameCtx {
-    From(String),
-    To(String),
+/// The all-zero hash git prints for the side of an index line that does not
+/// exist (the old side of an added file, the new side of a deleted one).
+fn is_null_blob(hash: &str) -> bool {
+    !hash.is_empty() && hash.bytes().all(|b| b == b'0')
+}
+
+enum PathCtx {
+    RenameFrom(String),
+    RenameTo(String),
+    CopyFrom(String),
+    CopyTo(String),
+}
+
+/// The operand of a `---` / `+++` line.
+enum SidePath {
+    /// `/dev/null`: the file does not exist on this side.
+    Null,
+    Path(String),
 }
 
 struct DiffFileBuilder {
-    status: FileStatus,
-    old_path: String,
-    new_path: String,
+    /// Paths from the `diff --git` header; a fallback only, because the
+    /// header is ambiguous for unquoted names with spaces.
+    header_old: String,
+    header_new: String,
+    /// `--- ` / `+++ ` operands (`a/` / `b/` stripped).
+    minus: Option<SidePath>,
+    plus: Option<SidePath>,
+    /// `new file mode` / `deleted file mode` seen.
+    new_file: bool,
+    deleted_file: bool,
     hunks: Vec<DiffHunk>,
     binary: bool,
     additions: u32,
     deletions: u32,
     rename_from: Option<String>,
     rename_to: Option<String>,
+    copy_from: Option<String>,
+    copy_to: Option<String>,
     /// Set by `old mode` / `new mode`. A mode-only change has no hunks and
     /// must not be mistaken for a binary file.
     mode_changed: bool,
@@ -618,96 +720,137 @@ struct DiffFileBuilder {
 }
 
 impl DiffFileBuilder {
-    fn new(diff_line: &str) -> Self {
-        let (old_path, new_path) = parse_diff_git_paths(diff_line);
-
-        let status = if new_path == "/dev/null" {
-            FileStatus::Deleted
-        } else {
-            FileStatus::Modified
-        };
-
+    fn blank(header_old: String, header_new: String) -> Self {
         DiffFileBuilder {
-            status,
-            old_path,
-            new_path,
+            header_old,
+            header_new,
+            minus: None,
+            plus: None,
+            new_file: false,
+            deleted_file: false,
             hunks: Vec::new(),
             binary: false,
             additions: 0,
             deletions: 0,
             rename_from: None,
             rename_to: None,
+            copy_from: None,
+            copy_to: None,
             mode_changed: false,
             old_blob: None,
             new_blob: None,
         }
+    }
+
+    fn new(diff_line: &str) -> Self {
+        let (old_path, new_path) = parse_diff_git_paths(diff_line);
+        Self::blank(old_path, new_path)
     }
 
     fn new_from_paths(line: &str) -> Self {
-        let unquoted = unquote_path(line.trim_start_matches('-').trim_start_matches('+'));
-        let stripped = unquoted.as_str();
-        let (old, new) = if line.starts_with("--- ") {
-            (
-                stripped.strip_prefix("a/").unwrap_or(stripped).to_string(),
-                String::new(),
-            )
-        } else {
-            (
-                String::new(),
-                stripped.strip_prefix("b/").unwrap_or(stripped).to_string(),
-            )
-        };
-        DiffFileBuilder {
-            status: FileStatus::Modified,
-            old_path: old,
-            new_path: new,
-            hunks: Vec::new(),
-            binary: false,
-            additions: 0,
-            deletions: 0,
-            rename_from: None,
-            rename_to: None,
-            mode_changed: false,
-            old_blob: None,
-            new_blob: None,
-        }
+        let mut builder = Self::blank(String::new(), String::new());
+        builder.set_paths(line);
+        builder
     }
 
     fn new_from_hunk() -> Self {
-        DiffFileBuilder {
-            status: FileStatus::Modified,
-            old_path: String::new(),
-            new_path: String::new(),
-            hunks: Vec::new(),
-            binary: false,
-            additions: 0,
-            deletions: 0,
-            rename_from: None,
-            rename_to: None,
-            mode_changed: false,
-            old_blob: None,
-            new_blob: None,
-        }
+        Self::blank(String::new(), String::new())
     }
 
+    /// Record a `---` / `+++` path line.
     fn set_paths(&mut self, line: &str) {
         // Git quotes unusual paths: --- "a/my file.rs", +++ "b/caf\303\251"
-        let unquoted = unquote_path(&line[4..]);
-        let stripped = unquoted.as_str();
-        if line.starts_with("--- ") {
-            if stripped != "/dev/null" {
-                self.old_path = stripped.strip_prefix("a/").unwrap_or(stripped).to_string();
+        let operand = decode_path_operand(&line[4..], true);
+        let side = |prefix: &str| {
+            if operand == "/dev/null" {
+                SidePath::Null
+            } else {
+                SidePath::Path(strip_side_prefix(&operand, prefix))
             }
-        } else if line.starts_with("+++ ") && stripped != "/dev/null" {
-            self.new_path = stripped.strip_prefix("b/").unwrap_or(stripped).to_string();
+        };
+        if line.starts_with("--- ") {
+            self.minus = Some(side("a/"));
+        } else if line.starts_with("+++ ") {
+            self.plus = Some(side("b/"));
         }
     }
 
-    fn set_rename(&mut self, ctx: RenameCtx) {
-        match ctx {
-            RenameCtx::From(p) => self.rename_from = Some(p),
-            RenameCtx::To(p) => self.rename_to = Some(p),
+    /// Apply a header line other than `---`/`+++` (rename/copy, mode, index
+    /// and similarity lines). Returns false when `line` is not one of them.
+    fn apply_meta_line(&mut self, line: &str) -> bool {
+        if let Some(ctx) = path_context(line) {
+            match ctx {
+                PathCtx::RenameFrom(p) => self.rename_from = Some(p),
+                PathCtx::RenameTo(p) => self.rename_to = Some(p),
+                PathCtx::CopyFrom(p) => self.copy_from = Some(p),
+                PathCtx::CopyTo(p) => self.copy_to = Some(p),
+            }
+            return true;
         }
+        if line.starts_with("new file mode ") {
+            self.new_file = true;
+            return true;
+        }
+        if line.starts_with("deleted file mode ") {
+            self.deleted_file = true;
+            return true;
+        }
+        if line.starts_with("old mode ") || line.starts_with("new mode ") {
+            self.mode_changed = true;
+            return true;
+        }
+        if let Some((old_blob, new_blob)) = parse_index_hashes(line) {
+            self.old_blob = Some(old_blob.to_string());
+            self.new_blob = Some(new_blob.to_string());
+            return true;
+        }
+        line.starts_with("index ")
+            || line.starts_with("similarity index ")
+            || line.starts_with("dissimilarity index ")
+    }
+
+    fn is_copy(&self) -> bool {
+        self.copy_from.is_some() || self.copy_to.is_some()
+    }
+
+    /// Final status and paths.
+    ///
+    /// An added file has no old path (`""`) and a deleted file has no new
+    /// path (`""`), as documented in `docs/output-schema.md`. Otherwise the
+    /// authoritative sources win over the `diff --git` header: `rename from`/
+    /// `rename to`, then `---`/`+++`. A copy is reported as an added file
+    /// (the schema has no copy status); the source path is not kept.
+    fn resolved(&self) -> (FileStatus, String, String) {
+        let status = if self.deleted_file || matches!(self.plus, Some(SidePath::Null)) {
+            FileStatus::Deleted
+        } else if self.new_file || matches!(self.minus, Some(SidePath::Null)) || self.is_copy() {
+            FileStatus::Added
+        } else if self.rename_from.is_some() || self.rename_to.is_some() {
+            FileStatus::Renamed
+        } else {
+            FileStatus::Modified
+        };
+        let side_path = |side: &Option<SidePath>| match side {
+            Some(SidePath::Path(p)) => Some(p.clone()),
+            _ => None,
+        };
+        let old_path = if status == FileStatus::Added {
+            String::new()
+        } else {
+            self.rename_from
+                .clone()
+                .or_else(|| side_path(&self.minus))
+                .unwrap_or_else(|| self.header_old.clone())
+        };
+        let new_path = if status == FileStatus::Deleted {
+            String::new()
+        } else {
+            self.rename_to
+                .clone()
+                .or_else(|| side_path(&self.plus))
+                .unwrap_or_else(|| self.header_new.clone())
+        };
+        (status, old_path, new_path)
     }
 
     fn add_hunk_counts(&mut self, hunk: &DiffHunkBuilder) {
@@ -733,74 +876,48 @@ impl DiffFileBuilder {
 
     fn finish(mut self, last_hunk: Option<DiffHunkBuilder>) -> DiffFile {
         if let Some(hunk_builder) = last_hunk {
-            // Add counts from this hunk
-            for line in &hunk_builder.lines {
-                match line.kind {
-                    DiffLineKind::Addition => self.additions += 1,
-                    DiffLineKind::Deletion => self.deletions += 1,
-                    DiffLineKind::Context => {}
-                }
-            }
-            self.hunks.push(DiffHunk {
-                old_start: hunk_builder.old_start,
-                old_lines: hunk_builder.old_lines,
-                new_start: hunk_builder.new_start,
-                new_lines: hunk_builder.new_lines,
-                header: hunk_builder.header,
-                lines: hunk_builder.lines,
-            });
+            self.add_hunk_counts(&hunk_builder);
+            self.push_hunk(hunk_builder);
         }
 
-        // Determine final status
-        if self.status == FileStatus::Modified && self.rename_from.is_some() {
-            self.status = FileStatus::Renamed;
-        }
-        if self.new_path == "/dev/null" {
-            self.status = FileStatus::Deleted;
-        }
-        // Handle the case where old_path is /dev/null but there are hunks (new file)
-        if self.old_path == "/dev/null" && self.additions > 0 && self.deletions == 0 {
-            self.status = FileStatus::Added;
-        }
-        // A new file with no line content at all (e.g. a new binary file) is
-        // still an addition.
-        if self.old_path == "/dev/null"
-            && self.status == FileStatus::Modified
-            && self.deletions == 0
-        {
-            self.status = FileStatus::Added;
-        }
+        let (status, old_path, new_path) = self.resolved();
 
         // Bitbucket's diff omits the "Binary files ... differ" marker: a
         // changed file that carries no hunks and no line counts is binary
-        // (the API only lists files that actually changed). Pure renames,
-        // mode-only changes, and empty files (identified by Git's empty blob
-        // hash) also have no hunks, so they are excluded.
-        let empty_file = self.old_blob.as_deref().is_some_and(is_empty_blob)
-            || self.new_blob.as_deref().is_some_and(is_empty_blob);
-        if !self.binary
-            && self.hunks.is_empty()
-            && self.additions == 0
-            && self.deletions == 0
-            && self.status != FileStatus::Renamed
-            && !self.mode_changed
-            && !empty_file
-        {
-            self.binary = true;
+        // (the API only lists files that actually changed). The exceptions are
+        // changes that legitimately have no hunks:
+        // - an empty file added or deleted: the real side is git's empty blob
+        //   and the other side is null (an empty <-> binary change is still
+        //   binary, so one empty side alone is not enough);
+        // - a pure rename, copy, or mode change: no content change, i.e. the
+        //   index line is absent or names the same blob on both sides.
+        if !self.binary && self.hunks.is_empty() && self.additions == 0 && self.deletions == 0 {
+            let empty_text_file = match status {
+                FileStatus::Added => {
+                    self.new_blob.as_deref().is_some_and(is_empty_blob)
+                        && self.old_blob.as_deref().is_none_or(is_null_blob)
+                }
+                FileStatus::Deleted => {
+                    self.old_blob.as_deref().is_some_and(is_empty_blob)
+                        && self.new_blob.as_deref().is_none_or(is_null_blob)
+                }
+                _ => false,
+            };
+            let content_unchanged = match (&self.old_blob, &self.new_blob) {
+                (Some(old), Some(new)) => old == new,
+                _ => true,
+            };
+            let metadata_only =
+                status == FileStatus::Renamed || self.is_copy() || self.mode_changed;
+            if !empty_text_file && !(metadata_only && content_unchanged) {
+                self.binary = true;
+            }
         }
 
         DiffFile {
-            status: self.status,
-            old_path: if self.old_path == "/dev/null" {
-                String::new()
-            } else {
-                self.old_path
-            },
-            new_path: if self.new_path == "/dev/null" {
-                String::new()
-            } else {
-                self.new_path
-            },
+            status,
+            old_path,
+            new_path,
             hunks: self.hunks,
             additions: self.additions,
             deletions: self.deletions,
@@ -844,7 +961,15 @@ index abc123..def456 100644
         let hunk = &file.hunks[0];
         assert_eq!(hunk.old_start, 1);
         assert_eq!(hunk.new_start, 1);
-        assert_eq!(hunk.lines.len(), 6);
+        // The bare empty line in the fixture is the hunk's blank context
+        // line (the header counts 5 old / 6 new lines), so it is kept.
+        assert_eq!(hunk.lines.len(), 7);
+        assert_eq!(hunk.lines[5].kind, DiffLineKind::Context);
+        assert_eq!(hunk.lines[5].content, "");
+        assert_eq!(hunk.lines[5].old_lineno, Some(4));
+        assert_eq!(hunk.lines[5].new_lineno, Some(5));
+        assert_eq!(hunk.lines[6].old_lineno, Some(5));
+        assert_eq!(hunk.lines[6].new_lineno, Some(6));
 
         // Context line 1 — leading space in diff is stripped
         assert_eq!(hunk.lines[0].kind, DiffLineKind::Context);
@@ -1356,5 +1481,286 @@ diff --git a/b.rs b/b.rs
         let files = parse(raw);
         assert_eq!(files[0].hunks.len(), 1);
         assert_eq!(files[0].deletions, 1);
+    }
+
+    // ---- added/deleted path contract (docs/output-schema.md) ----
+
+    #[test]
+    fn added_file_has_empty_old_path_and_deleted_file_has_empty_new_path() {
+        let added = parse(
+            "diff --git a/n.rs b/n.rs\nnew file mode 100644\nindex 0000000..abc1234\n--- /dev/null\n+++ b/n.rs\n@@ -0,0 +1 @@\n+x\n",
+        );
+        assert_eq!(added[0].status, FileStatus::Added);
+        assert_eq!(added[0].old_path, "");
+        assert_eq!(added[0].new_path, "n.rs");
+
+        let deleted = parse(
+            "diff --git a/d.rs b/d.rs\ndeleted file mode 100644\nindex abc1234..0000000\n--- a/d.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n",
+        );
+        assert_eq!(deleted[0].status, FileStatus::Deleted);
+        assert_eq!(deleted[0].old_path, "d.rs");
+        assert_eq!(deleted[0].new_path, "");
+
+        // The JSON contract: added -> old_path "", deleted -> new_path "".
+        let json = serde_json::to_value(&added[0]).unwrap();
+        assert_eq!(json["status"], "added");
+        assert_eq!(json["old_path"], "");
+        let json = serde_json::to_value(&deleted[0]).unwrap();
+        assert_eq!(json["status"], "deleted");
+        assert_eq!(json["new_path"], "");
+    }
+
+    #[test]
+    fn added_and_deleted_files_without_path_lines_keep_the_contract() {
+        // Empty files have no ---/+++ lines: only the header names them.
+        let added =
+            parse("diff --git a/e.txt b/e.txt\nnew file mode 100644\nindex 0000000..e69de29\n");
+        assert_eq!(added[0].old_path, "");
+        assert_eq!(added[0].new_path, "e.txt");
+        let deleted =
+            parse("diff --git a/e.txt b/e.txt\ndeleted file mode 100644\nindex e69de29..0000000\n");
+        assert_eq!(deleted[0].status, FileStatus::Deleted);
+        assert_eq!(deleted[0].old_path, "e.txt");
+        assert_eq!(deleted[0].new_path, "");
+    }
+
+    #[test]
+    fn dev_null_alone_decides_added_and_deleted() {
+        let added = parse("diff --git a/f b/f\n--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+x\n");
+        assert_eq!(added[0].status, FileStatus::Added);
+        assert_eq!(added[0].old_path, "");
+        let deleted = parse("diff --git a/f b/f\n--- a/f\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n");
+        assert_eq!(deleted[0].status, FileStatus::Deleted);
+        assert_eq!(deleted[0].new_path, "");
+    }
+
+    #[test]
+    fn pathspec_filtering_uses_the_resolved_paths() {
+        let raw = "diff --git a/n.rs b/n.rs\nnew file mode 100644\nindex 0000000..e69de29\ndiff --git a/d.rs b/d.rs\ndeleted file mode 100644\nindex e69de29..0000000\n";
+        assert_eq!(
+            filter_raw_diff(raw, &["n.rs".into()]),
+            split_raw_files(raw)[0]
+        );
+        assert_eq!(
+            filter_raw_diff(raw, &["d.rs".into()]),
+            split_raw_files(raw)[1]
+        );
+        assert_eq!(
+            filter_raw_diff(raw, &[":!n.rs".into()]),
+            split_raw_files(raw)[1]
+        );
+    }
+
+    // ---- diff --git header: each side is quoted independently ----
+
+    #[test]
+    fn header_with_only_the_old_side_quoted_is_decoded() {
+        let (old, new) =
+            parse_diff_git_paths(r#"diff --git "a/r\303\251sum\303\251.txt" b/resume.txt"#);
+        assert_eq!(old, "résumé.txt");
+        assert_eq!(new, "resume.txt");
+    }
+
+    #[test]
+    fn header_with_only_the_new_side_quoted_is_decoded() {
+        let (old, new) =
+            parse_diff_git_paths(r#"diff --git a/resume.txt "b/r\303\251sum\303\251.txt""#);
+        assert_eq!(old, "resume.txt");
+        assert_eq!(new, "résumé.txt");
+    }
+
+    #[test]
+    fn pure_rename_with_one_quoted_side_resolves_from_rename_lines() {
+        // No ---/+++ lines follow a pure rename, so nothing else corrects the
+        // header; the rename lines carry the true names.
+        let raw = "diff --git \"a/r\\303\\251sum\\303\\251.txt\" b/resume.txt\nsimilarity index 100%\nrename from \"r\\303\\251sum\\303\\251.txt\"\nrename to resume.txt\n";
+        let files = parse(raw);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].status, FileStatus::Renamed);
+        assert_eq!(files[0].old_path, "résumé.txt");
+        assert_eq!(files[0].new_path, "resume.txt");
+        assert!(!files[0].binary);
+    }
+
+    #[test]
+    fn unquoted_names_with_spaces_use_the_equal_halves_split() {
+        assert_eq!(
+            parse_diff_git_paths("diff --git a/my file.txt b/my file.txt"),
+            ("my file.txt".into(), "my file.txt".into())
+        );
+        // A directory literally called "b" after a space must not split early.
+        assert_eq!(
+            parse_diff_git_paths("diff --git a/my dir b/x.txt b/my dir b/x.txt"),
+            ("my dir b/x.txt".into(), "my dir b/x.txt".into())
+        );
+    }
+
+    #[test]
+    fn rename_between_unquoted_names_with_spaces_prefers_rename_lines() {
+        let raw = "diff --git a/old name.txt b/new name.txt\nsimilarity index 100%\nrename from old name.txt\nrename to new name.txt\n";
+        let files = parse(raw);
+        assert_eq!(files[0].old_path, "old name.txt");
+        assert_eq!(files[0].new_path, "new name.txt");
+        // Filtering agrees with parsing.
+        assert!(!filter_raw_diff(raw, &["new name.txt".into()]).is_empty());
+        assert!(!filter_raw_diff(raw, &["old name.txt".into()]).is_empty());
+    }
+
+    #[test]
+    fn path_lines_with_trailing_tab_are_trimmed() {
+        // Git appends a tab after unquoted names containing spaces.
+        let raw = "diff --git a/my file.txt b/my file.txt\nindex 1111111..2222222 100644\n--- a/my file.txt\t\n+++ b/my file.txt\t\n@@ -1 +1 @@\n-a\n+b\n";
+        let files = parse(raw);
+        assert_eq!(files[0].old_path, "my file.txt");
+        assert_eq!(files[0].new_path, "my file.txt");
+    }
+
+    // ---- binary heuristic ----
+
+    #[test]
+    fn empty_to_binary_and_binary_to_empty_changes_are_binary() {
+        for index in ["e69de29..abc1234", "abc1234..e69de29"] {
+            let raw = format!("diff --git a/f b/f\nindex {index} 100644\n");
+            let files = parse(&raw);
+            assert_eq!(files[0].status, FileStatus::Modified, "{index}");
+            assert!(files[0].binary, "{index}: one empty side is not enough");
+        }
+    }
+
+    #[test]
+    fn new_and_deleted_binary_files_without_marker_are_binary() {
+        let added =
+            parse("diff --git a/b.png b/b.png\nnew file mode 100644\nindex 0000000..abc1234\n");
+        assert!(added[0].binary);
+        let deleted =
+            parse("diff --git a/b.png b/b.png\ndeleted file mode 100644\nindex abc1234..0000000\n");
+        assert!(deleted[0].binary);
+    }
+
+    #[test]
+    fn empty_deleted_file_is_not_binary() {
+        let files = parse("diff --git a/e b/e\ndeleted file mode 100644\nindex e69de29..0000000\n");
+        assert_eq!(files[0].status, FileStatus::Deleted);
+        assert!(!files[0].binary);
+    }
+
+    #[test]
+    fn sha256_empty_blob_counts_as_empty() {
+        let files = parse(
+            "diff --git a/e b/e\nnew file mode 100644\nindex 0000000..473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813\n",
+        );
+        assert!(!files[0].binary);
+    }
+
+    #[test]
+    fn pure_copy_is_added_and_not_binary() {
+        let raw = "diff --git a/src.txt b/dst.txt\nsimilarity index 100%\ncopy from src.txt\ncopy to dst.txt\n";
+        let files = parse(raw);
+        assert_eq!(files.len(), 1);
+        // The schema has no copy status: a copy is a new file.
+        assert_eq!(files[0].status, FileStatus::Added);
+        assert_eq!(files[0].old_path, "");
+        assert_eq!(files[0].new_path, "dst.txt");
+        assert!(!files[0].binary, "a pure copy has no hunks by design");
+    }
+
+    #[test]
+    fn mode_change_combined_with_a_content_change_but_no_hunks_is_binary() {
+        let raw = "diff --git a/b.bin b/b.bin\nold mode 100644\nnew mode 100755\nindex abc1234..def5678\n";
+        assert!(parse(raw)[0].binary);
+        // The same mode change with an unchanged blob is metadata only.
+        let raw = "diff --git a/b.bin b/b.bin\nold mode 100644\nnew mode 100755\nindex abc1234..abc1234\n";
+        assert!(!parse(raw)[0].binary);
+    }
+
+    #[test]
+    fn rename_with_changed_blob_and_no_hunks_is_binary() {
+        let raw = "diff --git a/a.bin b/b.bin\nsimilarity index 90%\nrename from a.bin\nrename to b.bin\nindex abc1234..def5678 100644\n";
+        let files = parse(raw);
+        assert_eq!(files[0].status, FileStatus::Renamed);
+        assert!(files[0].binary);
+    }
+
+    // ---- blank lines inside hunks ----
+
+    #[test]
+    fn empty_line_in_hunk_is_a_blank_context_line_with_correct_numbers() {
+        // A relay stripped the single space from the blank context line.
+        let raw = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,4 +1,4 @@\n one\n\n-three\n+THREE\n four\n";
+        let files = parse(raw);
+        let lines = &files[0].hunks[0].lines;
+        assert_eq!(lines.len(), 5, "{lines:?}");
+        let shape: Vec<_> = lines
+            .iter()
+            .map(|l| (l.kind, l.old_lineno, l.new_lineno, l.content.as_str()))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                (DiffLineKind::Context, Some(1), Some(1), "one"),
+                (DiffLineKind::Context, Some(2), Some(2), ""),
+                (DiffLineKind::Deletion, Some(3), None, "three"),
+                (DiffLineKind::Addition, None, Some(3), "THREE"),
+                (DiffLineKind::Context, Some(4), Some(4), "four"),
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_lines_after_a_complete_hunk_are_not_content() {
+        let raw = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n\n\ndiff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-c\n+d\n";
+        let files = parse(raw);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].hunks[0].lines.len(), 2);
+        assert_eq!(files[1].hunks[0].lines.len(), 2);
+    }
+
+    #[test]
+    fn empty_line_is_skipped_when_only_one_side_still_expects_lines() {
+        // Old side done (deleted one line), new side still expecting one: an
+        // empty line cannot be context.
+        let raw = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1,2 @@\n-a\n\n+b\n";
+        let files = parse(raw);
+        let lines = &files[0].hunks[0].lines;
+        assert_eq!(lines.len(), 2, "{lines:?}");
+    }
+
+    // ---- verbatim filtering ----
+
+    #[test]
+    fn filter_raw_diff_is_byte_preserving_for_crlf_content() {
+        let a = "diff --git a/a.txt b/a.txt\nindex 1111111..2222222 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n keep\r\n-old\r\n+new\r\n";
+        let b = "diff --git a/b.txt b/b.txt\nold mode 100644\nnew mode 100755\n";
+        let raw = format!("{a}{b}");
+        let only_a = filter_raw_diff(&raw, &["a.txt".into()]);
+        assert_eq!(only_a, a);
+        assert!(only_a.contains("-old\r\n+new\r\n"));
+        assert_eq!(filter_raw_diff(&raw, &["b.txt".into()]), b);
+        assert_eq!(filter_raw_diff(&raw, &["*.txt".into()]), raw);
+        assert_eq!(filter_raw_diff(&raw, &["nope".into()]), "");
+    }
+
+    #[test]
+    fn filter_raw_diff_keeps_a_relay_that_made_every_line_crlf() {
+        let raw = "diff --git a/a.txt b/a.txt\r\n--- a/a.txt\r\n+++ b/a.txt\r\n@@ -1 +1 @@\r\n-old\r\n+new\r\n";
+        assert_eq!(filter_raw_diff(raw, &["a.txt".into()]), raw);
+        assert_eq!(parse(raw)[0].new_path, "a.txt");
+    }
+
+    #[test]
+    fn filter_raw_diff_does_not_add_a_trailing_newline() {
+        let raw = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n\\ No newline at end of file";
+        assert_eq!(filter_raw_diff(raw, &["a".into()]), raw);
+    }
+
+    #[test]
+    fn split_raw_files_slices_cover_the_input_after_the_first_header() {
+        let raw = "preamble\ndiff --git a/a b/a\n+x\ndiff --git a/b b/b\n+y";
+        let parts = split_raw_files(raw);
+        assert_eq!(
+            parts,
+            vec!["diff --git a/a b/a\n+x\n", "diff --git a/b b/b\n+y"]
+        );
+        assert!(split_raw_files("no headers here\n").is_empty());
     }
 }

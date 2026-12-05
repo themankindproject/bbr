@@ -48,13 +48,20 @@ pub fn create(
     slug: Option<&str>,
     set_active: bool,
 ) -> Result<()> {
+    // An empty name would be stored as `active_context = ""`, which every
+    // later command rejects as a configuration error.
+    if name.trim().is_empty() {
+        return Err(BitbucketError::Usage(
+            "context name must not be empty".into(),
+        ));
+    }
     let mut cfg = config::load_config()?;
     crate::git::validate_repo_segment("workspace", workspace)?;
     if let Some(slug) = slug {
         crate::git::validate_repo_segment("repository slug", slug)?;
     }
     if cfg.contexts.contains_key(name) {
-        return Err(BitbucketError::Other(format!(
+        return Err(BitbucketError::Usage(format!(
             "context \"{name}\" already exists"
         )));
     }
@@ -139,7 +146,7 @@ pub fn use_context(g: &GlobalArgs, name: &str) -> Result<()> {
     let entry = cfg
         .contexts
         .get(name)
-        .ok_or_else(|| BitbucketError::Other(format!("context \"{name}\" does not exist")))?;
+        .ok_or_else(|| BitbucketError::NotFound(format!("context \"{name}\" does not exist")))?;
     let switched = ContextSwitched {
         name: name.to_string(),
         workspace: entry.workspace.clone(),
@@ -166,7 +173,7 @@ pub async fn delete(g: &GlobalArgs, name: &str, yes: bool) -> Result<()> {
     }
     let mut cfg = config::load_config()?;
     if !cfg.contexts.contains_key(name) {
-        return Err(BitbucketError::Other(format!(
+        return Err(BitbucketError::NotFound(format!(
             "context \"{name}\" does not exist"
         )));
     }

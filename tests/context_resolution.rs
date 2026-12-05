@@ -405,3 +405,68 @@ fn context_create_and_config_set_refuse_unsafe_identities() {
         "repo",
     );
 }
+
+fn default_workspace(fixture: &Fixture, workspace: &str) {
+    fs::write(
+        fixture.home.path().join("bbr/credentials.toml"),
+        format!("[default]\nworkspace = \"{workspace}\"\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn default_workspace_replaces_the_git_workspace_but_not_explicit_choices() {
+    let fixture = Fixture::new(true);
+    default_workspace(&fixture, "default-team");
+
+    // Beats the git remote (workspace half only: the slug still comes from git).
+    fixture.assert_target(&[], "default-team", "git-repo");
+    fixture.assert_target(
+        &["--slug", "explicit-repo"],
+        "default-team",
+        "explicit-repo",
+    );
+    // Flags beat the default.
+    fixture.assert_target(&["--workspace", "flag-team"], "flag-team", "git-repo");
+    fixture.assert_target(
+        &["--workspace", "flag-team", "--slug", "flag-repo"],
+        "flag-team",
+        "flag-repo",
+    );
+    // So does an active context.
+    fixture.config(VALID);
+    fixture.assert_target(&[], "context-team", "context-repo");
+}
+
+#[test]
+fn default_workspace_serves_commands_run_outside_a_git_checkout() {
+    let fixture = Fixture::new(false);
+    default_workspace(&fixture, "default-team");
+    fixture.assert_target(&["--slug", "some-repo"], "default-team", "some-repo");
+}
+
+#[test]
+fn blank_default_workspace_is_ignored() {
+    let fixture = Fixture::new(true);
+    default_workspace(&fixture, "  ");
+    fixture.assert_target(&[], "git-team", "git-repo");
+}
+
+#[test]
+fn config_set_workspace_takes_effect_on_later_commands() {
+    let fixture = Fixture::new(true);
+    fixture.assert_target(&[], "git-team", "git-repo");
+    fixture
+        .bbr()
+        .args(["config", "set", "workspace", "saved-team"])
+        .assert()
+        .success();
+    fixture.assert_target(&[], "saved-team", "git-repo");
+    // Empty value clears it again.
+    fixture
+        .bbr()
+        .args(["config", "set", "workspace", ""])
+        .assert()
+        .success();
+    fixture.assert_target(&[], "git-team", "git-repo");
+}

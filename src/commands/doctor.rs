@@ -22,6 +22,15 @@ pub enum Status {
 }
 
 impl Status {
+    /// The glyph without styling, so rows can be padded by its visible width.
+    fn plain_glyph(self) -> &'static str {
+        match self {
+            Status::Ok => "[ok]",
+            Status::Warn => "!",
+            Status::Fail => "[X]",
+        }
+    }
+
     fn glyph(self) -> String {
         let theme = crate::output::theme::Theme::current();
         match self {
@@ -192,23 +201,65 @@ fn check_pager_tools() -> Check {
 }
 
 fn which_exists(bin: &str) -> bool {
+    let pathext = std::env::var("PATHEXT").ok();
     std::env::var_os("PATH")
         .map(|paths| {
             std::env::split_paths(&paths).any(|dir| {
-                let p = dir.join(bin);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    p.is_file()
-                        && std::fs::metadata(&p)
-                            .map(|m| m.permissions().mode() & 0o111 != 0)
-                            .unwrap_or(false)
-                }
-                #[cfg(not(unix))]
-                p.is_file()
+                executable_names(bin, pathext.as_deref())
+                    .iter()
+                    .any(|name| is_executable_file(&dir.join(name)))
             })
         })
         .unwrap_or(false)
+}
+
+/// File names that can satisfy a lookup for `bin` on this platform.
+#[cfg(unix)]
+fn executable_names(bin: &str, _pathext: Option<&str>) -> Vec<String> {
+    vec![bin.to_string()]
+}
+
+#[cfg(not(unix))]
+fn executable_names(bin: &str, pathext: Option<&str>) -> Vec<String> {
+    windows_executable_names(bin, pathext)
+}
+
+/// Windows resolves `less` to `less.exe`, `less.cmd`, … using `PATHEXT`; a
+/// bare-name lookup never finds them. A name that already carries one of the
+/// extensions is tried as given.
+#[cfg_attr(unix, allow(dead_code))]
+fn windows_executable_names(bin: &str, pathext: Option<&str>) -> Vec<String> {
+    let exts: Vec<String> = pathext
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or(".COM;.EXE;.BAT;.CMD")
+        .split(';')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(str::to_string)
+        .collect();
+    let lower = bin.to_ascii_lowercase();
+    let mut names = Vec::new();
+    if exts
+        .iter()
+        .any(|e| lower.ends_with(&e.to_ascii_lowercase()))
+    {
+        names.push(bin.to_string());
+    }
+    names.extend(exts.iter().map(|e| format!("{bin}{e}")));
+    names
+}
+
+fn is_executable_file(p: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        p.is_file()
+            && std::fs::metadata(p)
+                .map(|m| m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    p.is_file()
 }
 
 /// Online checks: reachability, quota, version currency. Scopes are NOT
@@ -291,25 +342,41 @@ async fn online_checks(g: &GlobalArgs) -> Result<Vec<Check>> {
     Ok(checks)
 }
 
+/// Append spaces after already-styled `text` so the *visible* width is
+/// `width`. Padding a styled string with `{:<N}` counts its ANSI escape bytes
+/// as columns and misaligns every colored row.
+fn pad_styled(text: &str, visible_width: usize, width: usize) -> String {
+    format!("{text}{}", " ".repeat(width.saturating_sub(visible_width)))
+}
+
+/// First line of a check's detail, for the one-row-per-check table. Multi-line
+/// details (an API error with a scope table) would break the layout; the full
+/// text stays in the JSON output.
+fn first_line(detail: &str) -> &str {
+    detail.lines().next().unwrap_or("").trim_end()
+}
+
 fn render_human(checks: &[Check]) -> String {
     let theme = crate::output::theme::Theme::current();
     let mut s = format!("{} bbr doctor\n", theme.bold("Environment check"));
     s.push_str(&format!("{}\n", theme.separator()));
     let name_w = checks.iter().map(|c| c.name.len()).max().unwrap_or(4);
     for c in checks {
+        let label = c.status.label();
         let colored_label = match c.status {
-            Status::Ok => theme.success(c.status.label()).into_owned(),
-            Status::Warn => theme.warn(c.status.label()).into_owned(),
-            Status::Fail => theme.error(c.status.label()).into_owned(),
+            Status::Ok => theme.success(label).into_owned(),
+            Status::Warn => theme.warn(label).into_owned(),
+            Status::Fail => theme.error(label).into_owned(),
         };
-        // Pad glyphs to a fixed 4-column gutter so ok/fail rows ([ok] / [X])
-        // and the warn row (!) stay vertically aligned.
+        // Pad before styling (see `pad_styled`): glyphs go in a fixed 4-column
+        // gutter so ok/fail rows ([ok] / [X]) and the warn row (!) stay
+        // vertically aligned, names in a name-wide column, labels in 5.
         s.push_str(&format!(
-            " {:<4} {:<name$}  {}\n",
-            c.status.glyph(),
-            theme.bold(c.name),
-            format_args!("{:<5} {}", colored_label, c.detail),
-            name = name_w
+            " {} {}  {} {}\n",
+            pad_styled(&c.status.glyph(), c.status.plain_glyph().len(), 4),
+            pad_styled(&theme.bold(c.name), c.name.len(), name_w),
+            pad_styled(&colored_label, label.len(), 5),
+            first_line(&c.detail),
         ));
     }
     let fails = checks.iter().filter(|c| c.status == Status::Fail).count();
@@ -333,4 +400,103 @@ pub async fn run(g: &GlobalArgs, strict: bool) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Strip SGR sequences so a rendered row can be measured by what a user sees.
+    fn visible(s: &str) -> String {
+        let mut out = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                for n in chars.by_ref() {
+                    if n == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    fn sample() -> Vec<Check> {
+        vec![
+            check("git", Status::Ok, "git version 2.50"),
+            check("rate limit", Status::Warn, "few requests left"),
+            check("api reachable", Status::Fail, "boom"),
+        ]
+    }
+
+    #[test]
+    fn padding_counts_visible_width_not_escape_bytes() {
+        let styled = "\x1b[1;32mok\x1b[0m";
+        let padded = pad_styled(styled, 2, 5);
+        assert_eq!(visible(&padded), "ok   ");
+        assert_eq!(pad_styled("abc", 3, 2), "abc", "never truncates");
+    }
+
+    #[test]
+    fn plain_rows_have_aligned_columns() {
+        let out = render_human(&sample());
+        let rows: Vec<&str> = out.lines().filter(|l| l.starts_with(' ')).collect();
+        assert_eq!(rows.len(), 3, "{out}");
+        // Detail starts in the same visible column on every row.
+        let starts: Vec<usize> = rows
+            .iter()
+            .map(|r| {
+                let v = visible(r);
+                v.find("git version")
+                    .or_else(|| v.find("few requests"))
+                    .or_else(|| v.find("boom"))
+                    .unwrap()
+            })
+            .collect();
+        assert!(starts.windows(2).all(|w| w[0] == w[1]), "{starts:?}\n{out}");
+    }
+
+    #[test]
+    fn multi_line_details_render_on_one_row() {
+        let checks = vec![
+            check(
+                "api reachable",
+                Status::Fail,
+                "HTTP 403 Forbidden: denied\n\n  Scope  Status\n  repo:write  MISSING",
+            ),
+            check("git", Status::Ok, "git version 2"),
+        ];
+        let out = render_human(&checks);
+        assert!(out.contains("HTTP 403 Forbidden: denied"), "{out}");
+        assert!(
+            !out.contains("MISSING"),
+            "continuation lines dropped: {out}"
+        );
+        assert_eq!(
+            out.lines().filter(|l| l.starts_with(' ')).count(),
+            2,
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn windows_lookup_tries_pathext_extensions() {
+        let names = windows_executable_names("less", Some(".COM;.EXE;.BAT"));
+        assert_eq!(names, ["less.COM", "less.EXE", "less.BAT"]);
+        // Default PATHEXT when the variable is unset or blank.
+        assert!(windows_executable_names("bat", None).contains(&"bat.EXE".to_string()));
+        assert!(windows_executable_names("bat", Some("  ")).contains(&"bat.CMD".to_string()));
+        // An explicit extension is tried as given first.
+        let names = windows_executable_names("less.exe", Some(".COM;.EXE"));
+        assert_eq!(names[0], "less.exe");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_lookup_uses_the_bare_name() {
+        assert_eq!(executable_names("less", Some(".EXE")), ["less"]);
+    }
 }

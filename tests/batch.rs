@@ -76,13 +76,14 @@ async fn cleanup_uses_merged_pr_heads_not_a_nonexistent_branch_flag() {
                 "id": 5,
                 "state": "MERGED",
                 "title": "merged",
-                "source": {"branch": {"name": "feature-5"}, "commit": {"hash": "abc"}},
+                // The API abbreviates PR commit hashes to 12 hex digits.
+                "source": {"branch": {"name": "feature-5"}, "commit": {"hash": "abc123def456"}},
                 "destination": {"branch": {"name": "main"}}
             }, {
                 "id": 6,
                 "state": "MERGED",
                 "title": "reused branch",
-                "source": {"branch": {"name": "feature-6"}, "commit": {"hash": "old"}},
+                "source": {"branch": {"name": "feature-6"}, "commit": {"hash": "0123456789ab"}},
                 "destination": {"branch": {"name": "main"}}
             }]
         })))
@@ -92,10 +93,18 @@ async fn cleanup_uses_merged_pr_heads_not_a_nonexistent_branch_flag() {
         .and(path("/repositories/ws/repo/refs/branches"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "values": [
-                {"name": "feature-5", "target": {"hash": "abc"}},
-                {"name": "feature-6", "target": {"hash": "new-commits"}},
-                {"name": "main", "target": {"hash": "abc"}}
+                // Branch tips are full SHAs.
+                {"name": "feature-5", "target": {"hash": "abc123def4567890abc123def4567890abc123de"}},
+                {"name": "feature-6", "target": {"hash": "ffffffffffffffffffffffffffffffffffffffff"}},
+                {"name": "main", "target": {"hash": "abc123def4567890abc123def4567890abc123de"}}
             ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repositories/ws/repo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "slug": "repo", "mainbranch": {"name": "main"}
         })))
         .mount(&server)
         .await;
@@ -120,6 +129,67 @@ async fn cleanup_uses_merged_pr_heads_not_a_nonexistent_branch_flag() {
     assert_eq!(actions.len(), 1, "{plan}");
     assert_eq!(actions[0]["branch_name"], "feature-5");
     assert_eq!(actions[0]["is_remote"], true);
+}
+
+#[tokio::test]
+async fn cleanup_protects_the_main_branch_and_open_pr_destinations() {
+    let server = MockServer::start().await;
+    // Every listing answers with the same PRs: #1 merged `trunk` and
+    // `parent`; #2 is open and targets `parent` (a stacked PR).
+    Mock::given(method("GET"))
+        .and(path("/repositories/ws/repo/pullrequests"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "values": [{
+                "id": 1, "state": "MERGED", "title": "m",
+                "source": {"branch": {"name": "trunk"}, "commit": {"hash": "aaaaaaaaaaaa"}},
+                "destination": {"branch": {"name": "x"}}
+            }, {
+                "id": 3, "state": "MERGED", "title": "m2",
+                "source": {"branch": {"name": "parent"}, "commit": {"hash": "bbbbbbbbbbbb"}},
+                "destination": {"branch": {"name": "x"}}
+            }, {
+                "id": 2, "state": "OPEN", "title": "child",
+                "source": {"branch": {"name": "child"}, "commit": {"hash": "cccccccccccc"}},
+                "destination": {"branch": {"name": "parent"}}
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repositories/ws/repo/refs/branches"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "values": [
+                {"name": "trunk", "target": {"hash": "aaaaaaaaaaaa0000000000000000000000000000"}},
+                {"name": "parent", "target": {"hash": "bbbbbbbbbbbb0000000000000000000000000000"}}
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repositories/ws/repo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "slug": "repo", "mainbranch": {"name": "trunk"}
+        })))
+        .mount(&server)
+        .await;
+
+    let out = bbr(
+        &server,
+        &[
+            "batch",
+            "cleanup-merged-branches",
+            "--dry-run",
+            "--remote",
+            "--json",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let plan: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(plan["action_count"], 0, "{plan}");
 }
 
 #[tokio::test]

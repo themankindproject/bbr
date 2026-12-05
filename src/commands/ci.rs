@@ -28,6 +28,43 @@ fn parse_notify_arg(v: Option<&str>) -> Result<Option<(NotifyKind, Option<String
     parse_notify(v).map_err(BitbucketError::Other)
 }
 
+/// The instant `secs` seconds after `start`, or `None` for "no deadline":
+/// `0` means unlimited, and so does a value too large to represent (a plain
+/// `Instant + Duration` panics on overflow, e.g. `--wait-timeout
+/// 18446744073709551615`).
+pub(crate) fn deadline_after(start: Instant, secs: u64) -> Option<Instant> {
+    if secs == 0 {
+        return None;
+    }
+    start.checked_add(Duration::from_secs(secs))
+}
+
+/// Consecutive failed polls after which a watch loop gives up. Each failed
+/// poll has already been retried by the HTTP client, so this is a sustained
+/// outage, not a blip.
+pub(crate) const MAX_CONSECUTIVE_POLL_FAILURES: u32 = 10;
+
+/// Triage a failed poll inside a watch loop. Auth and not-found failures
+/// cannot heal by retrying and abort immediately; anything else is treated
+/// as transient until [`MAX_CONSECUTIVE_POLL_FAILURES`] in a row. `Ok` carries
+/// the reason to warn with before retrying on the next tick. Without the cap a
+/// watch with no `--wait-timeout` would poll a dead endpoint forever.
+pub(crate) fn poll_failed(e: BitbucketError, consecutive_failures: &mut u32) -> Result<String> {
+    if matches!(
+        e,
+        BitbucketError::AuthFailed(_) | BitbucketError::NoCredentials | BitbucketError::NotFound(_)
+    ) {
+        return Err(e);
+    }
+    *consecutive_failures += 1;
+    if *consecutive_failures >= MAX_CONSECUTIVE_POLL_FAILURES {
+        return Err(BitbucketError::Other(format!(
+            "giving up after {MAX_CONSECUTIVE_POLL_FAILURES} consecutive failed polls; last error: {e}"
+        )));
+    }
+    Ok(e.to_string())
+}
+
 #[derive(Debug, Serialize)]
 pub struct CiStatusOut {
     pub branch: String,
@@ -330,8 +367,8 @@ pub async fn watch(g: &GlobalArgs, branch: Option<&str>, opts: WatchOptions) -> 
         /// Terminal and fully streamed: no further log requests needed.
         drained: bool,
         /// Bytes after the last newline, held until the line completes or the
-        /// step finishes.
-        pending: String,
+        /// step finishes. Raw bytes: a log may not be valid UTF-8.
+        pending: Vec<u8>,
     }
 
     // Always present: it stays empty unless `include_logs`, and an empty map
@@ -354,7 +391,8 @@ pub async fn watch(g: &GlobalArgs, branch: Option<&str>, opts: WatchOptions) -> 
 
     let mut current = initial;
     let watch_started = Instant::now();
-    let deadline = (timeout_secs > 0).then(|| watch_started + Duration::from_secs(timeout_secs));
+    let deadline = deadline_after(watch_started, timeout_secs);
+    let mut poll_failures = 0u32;
     let mut current_step_name: Option<String> = None;
     let outcome = loop {
         let is_terminal = current.is_terminal();
@@ -379,7 +417,9 @@ pub async fn watch(g: &GlobalArgs, branch: Option<&str>, opts: WatchOptions) -> 
             // When parallel steps stream at once, tag each line with its step
             // name so interleaved output stays readable. Sequential pipelines
             // (one active step) keep the clean unlabeled format.
-            let concurrent = steps.iter().filter(|s| !s.is_terminal()).count() >= 2;
+            // Only steps actually running count: pending/ready ones have no
+            // output yet, so a sequential pipeline never gets tags.
+            let concurrent = steps.iter().filter(|s| is_in_progress(s)).count() >= 2;
             current_step_name = steps
                 .iter()
                 .find(|s| !s.is_terminal())
@@ -403,7 +443,7 @@ pub async fn watch(g: &GlobalArgs, branch: Option<&str>, opts: WatchOptions) -> 
                             line_no: 1,
                             terminal_polls: 0,
                             drained: false,
-                            pending: String::new(),
+                            pending: Vec::new(),
                         },
                     );
                     resume_offset_remaining = 0;
@@ -420,7 +460,7 @@ pub async fn watch(g: &GlobalArgs, branch: Option<&str>, opts: WatchOptions) -> 
                         line_no: 1,
                         terminal_polls: 0,
                         drained: false,
-                        pending: String::new(),
+                        pending: Vec::new(),
                     });
                 if state.drained {
                     continue;
@@ -455,7 +495,7 @@ pub async fn watch(g: &GlobalArgs, branch: Option<&str>, opts: WatchOptions) -> 
                 let step_done = step.is_terminal();
 
                 let (body, range_honored) = match client
-                    .step_log_range_checked(
+                    .step_log_range_bytes(
                         &repo.workspace,
                         &repo.slug,
                         &uuid,
@@ -514,16 +554,19 @@ pub async fn watch(g: &GlobalArgs, branch: Option<&str>, opts: WatchOptions) -> 
                     // the old hold-back-until-next-poll logic dropped when the
                     // watch loop exited as soon as the pipeline was terminal.
                     let mut combined = std::mem::take(&mut state.pending);
-                    combined.push_str(chunk);
+                    combined.extend_from_slice(chunk);
                     let emit_end = if step_done {
                         combined.len()
                     } else {
-                        combined.rfind('\n').map(|i| i + 1).unwrap_or(0)
+                        complete_lines_end(&combined)
                     };
 
                     if emit_end > 0 {
                         let label = concurrent.then(|| step_tag(&step.name));
-                        for line in combined[..emit_end].lines() {
+                        // Offsets and line cuts are in raw bytes; only the
+                        // text shown is decoded (lossily).
+                        let text = String::from_utf8_lossy(&combined[..emit_end]);
+                        for line in text.lines() {
                             let num = line_numbers.then_some(state.line_no);
                             if g.json {
                                 captured_logs.push(CiWatchLogLine {
@@ -536,7 +579,7 @@ pub async fn watch(g: &GlobalArgs, branch: Option<&str>, opts: WatchOptions) -> 
                             state.line_no += 1;
                         }
                     }
-                    state.pending = combined[emit_end..].to_string();
+                    state.pending = combined[emit_end..].to_vec();
                     // All fetched bytes are consumed; pending bytes are held
                     // in memory, so the next range starts after them.
                     state.offset = state.offset.saturating_add(chunk.len() as u64);
@@ -554,7 +597,8 @@ pub async fn watch(g: &GlobalArgs, branch: Option<&str>, opts: WatchOptions) -> 
                             state.header_printed = true;
                         }
                         let label = concurrent.then(|| step_tag(&step.name));
-                        for line in state.pending.lines() {
+                        let text = String::from_utf8_lossy(&state.pending);
+                        for line in text.lines() {
                             let num = line_numbers.then_some(state.line_no);
                             if g.json {
                                 captured_logs.push(CiWatchLogLine {
@@ -602,25 +646,30 @@ pub async fn watch(g: &GlobalArgs, branch: Option<&str>, opts: WatchOptions) -> 
             pause = pause.min(d.saturating_duration_since(Instant::now()));
         }
         time::sleep(pause).await;
-        // Poll errors are transient (network blip, timeout, 5xx): warn and
-        // keep watching on the next tick instead of aborting a long-running
-        // watch. Only auth failures are fatal — retrying can't fix those.
+        // Poll errors are usually transient (network blip, timeout, 5xx): warn
+        // and keep watching on the next tick instead of aborting a
+        // long-running watch. Auth and not-found failures are fatal —
+        // retrying can't fix those — and so is a long unbroken run of
+        // failures, which would otherwise spin forever without a timeout.
         match client
             .get_pipeline(&repo.workspace, &repo.slug, &uuid)
             .await
         {
-            Ok(p) => current = p,
+            Ok(p) => {
+                current = p;
+                poll_failures = 0;
+            }
             Err(e) => {
-                if matches!(e, BitbucketError::AuthFailed(_)) {
-                    return Err(e);
-                }
-                emit(format!("warning: poll failed ({}), retrying next tick", e));
+                let reason = poll_failed(e, &mut poll_failures)?;
+                emit(format!(
+                    "warning: poll failed ({reason}), retrying next tick"
+                ));
             }
         }
     };
     spinner.finish();
     if let Some((kind, cmd)) = &notify {
-        let msg = format!("pipeline for '{}' reached {}", branch, current.state_name());
+        let msg = watch_notify_message(&branch, outcome, current.state_name(), timeout_secs);
         notify_backend::notify(*kind, &msg, cmd.as_deref(), g.json);
     }
 
@@ -637,52 +686,45 @@ pub async fn watch(g: &GlobalArgs, branch: Option<&str>, opts: WatchOptions) -> 
     let final_state = current.state_name().to_string();
     let success =
         outcome == WatchOutcome::Completed && final_state.eq_ignore_ascii_case("SUCCESSFUL");
-    let failing_step = raw_steps.iter().find(|s| s.is_failed());
+    let failing_step = pick_failed_step(&raw_steps);
+    // `failure_log_partial`: the excerpt is only the end of a longer log, so
+    // line numbers in it are not positions in the log.
+    let mut failure_log_partial = false;
     let failure_log = if outcome == WatchOutcome::Completed && !success && !include_logs {
         // If --logs was on, we already streamed everything — no need to
         // dump the tail again. Only fetch the tail when --logs is off
         // (classic behavior: show last 120 lines of failing step on failure).
         //
-        // The excerpt only needs the end of the log, so request a bounded
-        // suffix range instead of downloading a potentially multi-MB log
-        // in full. Falls back to the complete log when the server (or an
-        // intermediary) ignores the Range header.
-        const FAILURE_LOG_TAIL_BYTES: u64 = 64 * 1024;
+        // The excerpt only needs the end of the log, so request the last
+        // 64 KiB (`Range: bytes=-65536`) instead of downloading a
+        // potentially multi-MB log in full. When the server (or an
+        // intermediary) ignores the Range header the whole log arrives and
+        // only its tail is kept.
         match failing_step.or_else(|| raw_steps.last()) {
             // An expired or stopped pipeline may never have run a step.
             None => None,
-            Some(step) => {
-                let failure_log_text = client
-                    .step_log_range(
-                        &repo.workspace,
-                        &repo.slug,
-                        &uuid,
-                        &step.uuid,
-                        FAILURE_LOG_TAIL_BYTES.saturating_sub(1),
-                    )
-                    .await
-                    .unwrap_or_else(|_| {
-                        // Range rejected (or transport error): fall back to the
-                        // full log so the failure excerpt is still produced.
-                        String::new()
-                    });
-                let failure_log_text = if failure_log_text.is_empty() {
-                    // A missing log (404 — moved to long-term storage or
-                    // never written) must not fail a watch whose result is
-                    // already known: the pipeline's own exit code (5) is the
-                    // contract, not the excerpt fetch.
-                    client
-                        .step_log(&repo.workspace, &repo.slug, &uuid, &step.uuid)
-                        .await
-                        .map(|log| log.text)
-                        .unwrap_or_default()
-                } else {
-                    failure_log_text
-                };
-                // No log at all: omit the excerpt instead of rendering an
-                // empty "last 120 log lines" section.
-                (!failure_log_text.is_empty()).then_some(failure_log_text)
-            }
+            // A missing log (404 — moved to long-term storage or never
+            // written) or any other fetch failure must not fail a watch whose
+            // result is already known: the pipeline's own exit code (5) is
+            // the contract, not the excerpt fetch. No log at all omits the
+            // excerpt instead of rendering an empty "last 120 log lines".
+            Some(step) => match client
+                .step_log_suffix_bytes(
+                    &repo.workspace,
+                    &repo.slug,
+                    &uuid,
+                    &step.uuid,
+                    FAILURE_LOG_TAIL_BYTES as u64,
+                )
+                .await
+            {
+                Ok((bytes, honored)) => failure_log_tail(bytes, honored, FAILURE_LOG_TAIL_BYTES)
+                    .map(|(text, partial)| {
+                        failure_log_partial = partial;
+                        text
+                    }),
+                Err(_) => None,
+            },
         }
     } else {
         None
@@ -743,9 +785,16 @@ pub async fn watch(g: &GlobalArgs, branch: Option<&str>, opts: WatchOptions) -> 
         // nothing in the log classifies as an error.
         match extract_failure_context(&log, 10, 30) {
             Some((line_no, excerpt)) => {
-                human.push_str(&format!(
-                    "\n\n--- first error (line {line_no}) ± context ---\n"
-                ));
+                // Line numbers only mean something for a complete log.
+                if failure_log_partial {
+                    human.push_str(
+                        "\n\n--- first error (in the last 64 KiB of the log) ± context ---\n",
+                    );
+                } else {
+                    human.push_str(&format!(
+                        "\n\n--- first error (line {line_no}) ± context ---\n"
+                    ));
+                }
                 human.push_str(&highlight_log_chunk(theme, &excerpt));
             }
             None => {
@@ -891,7 +940,7 @@ pub async fn tail(
         // Stream the current step until it reaches a terminal state.
         loop {
             let log_response = client
-                .step_log_range_checked(
+                .step_log_range_bytes(
                     &repo.workspace,
                     &repo.slug,
                     &pipeline_uuid,
@@ -910,11 +959,13 @@ pub async fn tail(
                     if !chunk.is_empty() {
                         // Only emit up to the last complete line. If the chunk
                         // doesn't end with '\n', hold back the partial trailing
-                        // line so the next poll re-fetches it complete.
-                        let printable_end = if chunk.ends_with('\n') {
+                        // line so the next poll re-fetches it complete. Once
+                        // the step is terminal nothing more will complete it,
+                        // so its final unterminated line is printed too.
+                        let printable_end = if step_is_terminal {
                             chunk.len()
                         } else {
-                            chunk.rfind('\n').map(|i| i + 1).unwrap_or(0)
+                            complete_lines_end(chunk)
                         };
 
                         if printable_end > 0 {
@@ -929,14 +980,11 @@ pub async fn tail(
                                     &mut offset,
                                 )?;
                             } else {
+                                let text = String::from_utf8_lossy(printable);
                                 let rendered = if line_numbers {
-                                    render_log_chunk_numbered(
-                                        theme,
-                                        &chunk[..printable_end],
-                                        &mut nums,
-                                    )
+                                    render_log_chunk_numbered(theme, &text, &mut nums)
                                 } else {
-                                    highlight_log_chunk(theme, &chunk[..printable_end])
+                                    highlight_log_chunk(theme, &text)
                                 };
                                 crate::output::print_block(&rendered)?;
                                 offset += printable_end as u64;
@@ -1075,7 +1123,7 @@ pub async fn tail(
             for _ in 0..3 {
                 time::sleep(Duration::from_secs(interval.max(1))).await;
                 let (body, range_honored) = match client
-                    .step_log_range_checked(
+                    .step_log_range_bytes(
                         &repo.workspace,
                         &repo.slug,
                         &pipeline_uuid,
@@ -1107,34 +1155,27 @@ pub async fn tail(
                 if chunk.is_empty() {
                     break;
                 }
-                // Same partial-line holdback as the main stream loop: only
-                // emit up to the last complete newline so a line split across
-                // the final flush isn't emitted twice.
-                let printable_end = if chunk.ends_with('\n') {
-                    chunk.len()
+                // The step is terminal here, so a final line without a
+                // newline is complete as it stands: print everything.
+                let printable = chunk;
+                if g.json {
+                    emit_tail_log_json(
+                        &pipeline_uuid,
+                        &current_step_uuid,
+                        &current_step_name,
+                        printable,
+                        &mut nums,
+                        &mut offset,
+                    )?;
                 } else {
-                    chunk.rfind('\n').map(|i| i + 1).unwrap_or(0)
-                };
-                if printable_end > 0 {
-                    let printable = &chunk[..printable_end];
-                    if g.json {
-                        emit_tail_log_json(
-                            &pipeline_uuid,
-                            &current_step_uuid,
-                            &current_step_name,
-                            printable,
-                            &mut nums,
-                            &mut offset,
-                        )?;
+                    let text = String::from_utf8_lossy(printable);
+                    let rendered = if line_numbers {
+                        render_log_chunk_numbered(theme, &text, &mut nums)
                     } else {
-                        let rendered = if line_numbers {
-                            render_log_chunk_numbered(theme, &chunk[..printable_end], &mut nums)
-                        } else {
-                            highlight_log_chunk(theme, &chunk[..printable_end])
-                        };
-                        crate::output::print_block(&rendered)?;
-                        offset += printable_end as u64;
-                    }
+                        highlight_log_chunk(theme, &text)
+                    };
+                    crate::output::print_block(&rendered)?;
+                    offset += printable.len() as u64;
                 }
             }
         }
@@ -1196,28 +1237,31 @@ pub async fn logs(
 
     let steps = steps_for_pipeline(&client, &repo.workspace, &repo.slug, &uuid).await?;
     let selected = select_step(&steps, step, failed, latest, smart_default)?;
-    let log = client
-        .step_log(&repo.workspace, &repo.slug, &uuid, &selected.uuid)
+    // Logs are arbitrary bytes: a file gets them exactly, while the terminal
+    // and `--json` show a lossy UTF-8 decoding (so the JSON stays valid and a
+    // single stray byte cannot fail the command).
+    let bytes = client
+        .step_log_bytes(&repo.workspace, &repo.slug, &uuid, &selected.uuid)
         .await?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
 
     let out = CiLogsOut {
         pipeline_uuid: uuid.clone(),
         step: Some(selected.uuid.clone()),
         step_name: Some(selected.name.clone()),
-        log: log.text.clone(),
+        log: text.clone(),
     };
 
     if let Some(path) = output {
-        std::fs::write(path, &log.text)
+        std::fs::write(path, &bytes)
             .map_err(|e| BitbucketError::Other(format!("writing {path}: {e}")))?;
         let fmt = make_formatter(g);
-        let human = format!("Wrote {} bytes to {path}", log.text.len());
+        let human = format!("Wrote {} bytes to {path}", bytes.len());
         return fmt.print(&out, &human);
     }
 
     let fmt = make_formatter(g);
-    let human = log.text;
-    fmt.print_paginated(&out, &human)
+    fmt.print_paginated(&out, &text)
 }
 
 pub async fn steps(g: &GlobalArgs, uuid: Option<&str>) -> Result<()> {
@@ -1494,47 +1538,14 @@ pub async fn trigger(
     vars: &[String],
     secured: &[String],
 ) -> Result<()> {
+    // Validate the variables before touching git or the network.
+    let variables_payload = trigger_variables(vars, secured)?;
     let repo = resolve_repo(g)?;
     let branch = match branch {
         Some(b) => b.to_string(),
         None => current_head()?.branch,
     };
     let client = client(g)?;
-
-    // Parse --var KEY=VALUE pairs. A malformed pair used to be dropped
-    // silently, triggering a pipeline without the variable the caller asked
-    // for.
-    let mut variables: Vec<(String, String)> = Vec::with_capacity(vars.len());
-    for var in vars {
-        let (key, value) = var.split_once('=').ok_or_else(|| {
-            BitbucketError::Usage(format!("invalid --var {var:?}: expected KEY=VALUE"))
-        })?;
-        if key.is_empty() {
-            return Err(BitbucketError::Usage(format!(
-                "invalid --var {var:?}: key must not be empty"
-            )));
-        }
-        variables.push((key.to_string(), value.to_string()));
-    }
-
-    // Build variables payload if any
-    let variables_payload: Option<Vec<serde_json::Value>> = if variables.is_empty() {
-        None
-    } else {
-        Some(
-            variables
-                .iter()
-                .map(|(key, value)| {
-                    let is_secured = secured.iter().any(|s| s == key);
-                    serde_json::json!({
-                        "key": key,
-                        "value": value,
-                        "secured": is_secured
-                    })
-                })
-                .collect(),
-        )
-    };
 
     let spinner = SpinnerGuard::new(make_spinner(g.json, g.quiet));
     spinner.set_message(format!("Triggering pipeline for '{branch}'..."));
@@ -1572,6 +1583,54 @@ pub async fn trigger(
     }
 }
 
+/// Parse `--var KEY=VALUE` pairs and `--secured KEY` flags into the API's
+/// variables payload (`None` when there are no variables).
+///
+/// A malformed pair used to be dropped silently, triggering a pipeline without
+/// the variable the caller asked for. Likewise a `--secured KEY` that matches
+/// no `--var` (a typo, or a value the caller meant to hide) used to be ignored,
+/// leaving the caller believing a secret was protected.
+fn trigger_variables(
+    vars: &[String],
+    secured: &[String],
+) -> Result<Option<Vec<serde_json::Value>>> {
+    let mut variables: Vec<(&str, &str)> = Vec::with_capacity(vars.len());
+    for var in vars {
+        let (key, value) = var.split_once('=').ok_or_else(|| {
+            BitbucketError::Usage(format!("invalid --var {var:?}: expected KEY=VALUE"))
+        })?;
+        if key.is_empty() {
+            return Err(BitbucketError::Usage(format!(
+                "invalid --var {var:?}: key must not be empty"
+            )));
+        }
+        variables.push((key, value));
+    }
+    for key in secured {
+        if !variables.iter().any(|(k, _)| k == key) {
+            return Err(BitbucketError::Usage(format!(
+                "--secured {key:?} matches no --var: pass the variable too (--var {key}=VALUE); \
+                 nothing was triggered"
+            )));
+        }
+    }
+    if variables.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        variables
+            .iter()
+            .map(|(key, value)| {
+                serde_json::json!({
+                    "key": key,
+                    "value": value,
+                    "secured": secured.iter().any(|s| s == key),
+                })
+            })
+            .collect(),
+    ))
+}
+
 async fn steps_for_pipeline(
     client: &BitbucketClient,
     workspace: &str,
@@ -1583,11 +1642,13 @@ async fn steps_for_pipeline(
 
 /// Return the portion of a log response that has not yet been emitted.
 ///
-/// A response to an honored Range request already contains only new bytes. If
+/// Logs are handled as raw bytes end to end (offsets are byte offsets, and a
+/// stray non-UTF-8 byte must not wedge the stream at a fixed offset). A
+/// response to an honored Range request already contains only new bytes. If
 /// a server ignores Range and returns the complete log, discard the prefix
-/// already emitted. If the log was truncated or the offset is not a UTF-8
-/// boundary, restart from the full response and reset the caller's offset.
-fn unseen_log_chunk(body: &str, range_honored: bool, offset: u64) -> (&str, bool) {
+/// already emitted. If the log was truncated (the offset lies past its end),
+/// restart from the full response and reset the caller's offset.
+fn unseen_log_chunk(body: &[u8], range_honored: bool, offset: u64) -> (&[u8], bool) {
     if range_honored {
         return (body, false);
     }
@@ -1601,6 +1662,86 @@ fn unseen_log_chunk(body: &str, range_honored: bool, offset: u64) -> (&str, bool
     }
 }
 
+/// Index just past the last newline of `buf` (`0` when it has none): the
+/// length of the prefix made of complete lines. The remainder is a partial
+/// line that a later poll may still extend.
+fn complete_lines_end(buf: &[u8]) -> usize {
+    buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)
+}
+
+/// How much of a failed step's log the failure excerpt looks at.
+const FAILURE_LOG_TAIL_BYTES: usize = 64 * 1024;
+
+/// Turn the body of a "last `limit` bytes" request into the text the failure
+/// excerpt is built from, plus whether it is only the end of a longer log.
+///
+/// `honored` says whether the server applied the suffix range; if not, `bytes`
+/// is the whole log and only its tail is kept. A tail starts mid-line, so it
+/// is cut to the first line boundary. An empty log yields `None`.
+fn failure_log_tail(bytes: Vec<u8>, honored: bool, limit: usize) -> Option<(String, bool)> {
+    if bytes.is_empty() {
+        return None;
+    }
+    // A representation shorter than the suffix comes back whole either way.
+    let partial = if honored {
+        bytes.len() >= limit
+    } else {
+        bytes.len() > limit
+    };
+    let mut tail: &[u8] = &bytes;
+    if bytes.len() > limit {
+        tail = &bytes[bytes.len() - limit..];
+    }
+    if partial {
+        if let Some(newline) = tail.iter().position(|&b| b == b'\n') {
+            tail = &tail[newline + 1..];
+        }
+    }
+    let text = String::from_utf8_lossy(tail).into_owned();
+    (!text.is_empty()).then_some((text, partial))
+}
+
+/// Text of the `--notify` message when `ci watch` stops.
+fn watch_notify_message(
+    branch: &str,
+    outcome: WatchOutcome,
+    state: &str,
+    timeout_secs: u64,
+) -> String {
+    match outcome {
+        // The pipeline did not "reach" the state it was merely in when the
+        // wait ran out.
+        WatchOutcome::TimedOut => {
+            format!("pipeline for '{branch}' timed out after {timeout_secs}s (still {state})")
+        }
+        WatchOutcome::Paused => format!("pipeline for '{branch}' paused at a manual step"),
+        WatchOutcome::Completed => format!("pipeline for '{branch}' reached {state}"),
+    }
+}
+
+/// Whether a step is running right now (not pending/ready, not finished).
+fn is_in_progress(step: &PipelineStep) -> bool {
+    step.state.name.eq_ignore_ascii_case("IN_PROGRESS")
+}
+
+/// The step to blame for a failed pipeline: the first one that `FAILED` or
+/// hit an `ERROR`, else the first `STOPPED` one. A stopped step is usually
+/// collateral of the real failure (or a manual stop), so it only wins when
+/// nothing failed.
+fn pick_failed_step(steps: &[PipelineStep]) -> Option<&PipelineStep> {
+    let rank = |s: &PipelineStep| {
+        if s.state_name().eq_ignore_ascii_case("STOPPED") {
+            1
+        } else {
+            0
+        }
+    };
+    steps
+        .iter()
+        .filter(|s| s.is_failed())
+        .min_by_key(|s| rank(s))
+}
+
 /// Emit one NDJSON event per complete log line and advance the byte offset.
 ///
 /// `nums` supplies stable line numbers even when `--line-numbers` is off; JSON
@@ -1609,19 +1750,19 @@ fn emit_tail_log_json(
     pipeline_uuid: &str,
     step_uuid: &str,
     step_name: &str,
-    chunk: &str,
+    chunk: &[u8],
     nums: &mut LineNumState,
     offset: &mut u64,
 ) -> Result<()> {
-    for line in chunk.split_inclusive('\n') {
-        let body = line.strip_suffix('\n').unwrap_or(line);
+    for line in chunk.split_inclusive(|&b| b == b'\n') {
+        let body = line.strip_suffix(b"\n").unwrap_or(line);
         let line_len = line.len() as u64;
         let event = CiTailLogEvent {
             event: "log",
             pipeline_uuid: pipeline_uuid.to_string(),
             step_uuid: step_uuid.to_string(),
             step_name: step_name.to_string(),
-            line: body.to_string(),
+            line: String::from_utf8_lossy(body).into_owned(),
             line_number: nums.next,
             offset: *offset + line_len,
         };
@@ -1653,7 +1794,7 @@ fn select_step<'a>(
             .ok_or_else(|| BitbucketError::NotFound(format!("no step matching '{selector}'")));
     }
     if failed || smart_default {
-        if let Some(step) = steps.iter().find(|s| s.is_failed()) {
+        if let Some(step) = pick_failed_step(steps) {
             return Ok(step);
         }
         if failed {
@@ -2138,35 +2279,227 @@ mod tests {
 
     #[test]
     fn full_log_response_emits_only_unseen_suffix() {
-        let full_log = "first line\nsecond line\n";
+        let full_log = b"first line\nsecond line\n";
         let (chunk, reset_offset) = unseen_log_chunk(full_log, false, "first line\n".len() as u64);
 
-        assert_eq!(chunk, "second line\n");
+        assert_eq!(chunk, b"second line\n");
         assert!(!reset_offset);
     }
 
     #[test]
     fn range_response_is_already_unseen() {
-        let (chunk, reset_offset) = unseen_log_chunk("second line\n", true, 11);
+        let (chunk, reset_offset) = unseen_log_chunk(b"second line\n", true, 11);
 
-        assert_eq!(chunk, "second line\n");
+        assert_eq!(chunk, b"second line\n");
         assert!(!reset_offset);
     }
 
     #[test]
     fn truncated_full_log_resets_the_stream_offset() {
-        let (chunk, reset_offset) = unseen_log_chunk("fresh log\n", false, 100);
+        let (chunk, reset_offset) = unseen_log_chunk(b"fresh log\n", false, 100);
 
-        assert_eq!(chunk, "fresh log\n");
+        assert_eq!(chunk, b"fresh log\n");
         assert!(reset_offset);
     }
 
+    /// A byte offset that lands inside a multi-byte character (or on an
+    /// invalid byte) is just an offset: bytes, not chars, are the unit.
     #[test]
-    fn invalid_utf8_boundary_resets_without_panicking() {
-        let (chunk, reset_offset) = unseen_log_chunk("é\n", false, 1);
+    fn byte_offsets_may_split_utf8_and_cross_invalid_bytes() {
+        let (chunk, reset_offset) = unseen_log_chunk("é\n".as_bytes(), false, 1);
+        assert_eq!(chunk, &"é\n".as_bytes()[1..]);
+        assert!(!reset_offset);
 
-        assert_eq!(chunk, "é\n");
-        assert!(reset_offset);
+        let log = b"ok\n\xff\xfe bad\nnext";
+        let (chunk, reset_offset) = unseen_log_chunk(log, false, 3);
+        assert_eq!(chunk, b"\xff\xfe bad\nnext");
+        assert!(!reset_offset);
+        // The offset advances past the bad bytes line by line.
+        let first = complete_lines_end(chunk);
+        assert_eq!(&chunk[..first], b"\xff\xfe bad\n");
+        assert_eq!(
+            String::from_utf8_lossy(&chunk[..first]),
+            "\u{fffd}\u{fffd} bad\n"
+        );
+    }
+
+    #[test]
+    fn complete_lines_end_cuts_at_the_last_newline() {
+        assert_eq!(complete_lines_end(b""), 0);
+        assert_eq!(complete_lines_end(b"partial"), 0);
+        assert_eq!(complete_lines_end(b"a\nb"), 2);
+        assert_eq!(complete_lines_end(b"a\nb\n"), 4);
+    }
+
+    // ---- failure-log tail ----------------------------------------------------
+
+    #[test]
+    fn failure_tail_of_a_short_log_is_the_whole_log() {
+        // Honored suffix on a log shorter than the window: returned whole,
+        // first line included, and not flagged partial.
+        let (text, partial) = failure_log_tail(b"line 1\nerror: x\n".to_vec(), true, 1024).unwrap();
+        assert_eq!(text, "line 1\nerror: x\n");
+        assert!(!partial);
+    }
+
+    #[test]
+    fn failure_tail_of_an_honored_suffix_drops_the_cut_first_line() {
+        // The server sent exactly the last 16 bytes, starting mid-line.
+        let body = b"rtial\nline 2\nlast\n".to_vec();
+        let limit = body.len();
+        let (text, partial) = failure_log_tail(body, true, limit).unwrap();
+        assert_eq!(text, "line 2\nlast\n");
+        assert!(partial);
+    }
+
+    #[test]
+    fn failure_tail_keeps_only_the_end_when_the_server_ignored_the_range() {
+        let mut full = String::new();
+        for i in 0..1000 {
+            full.push_str(&format!("line {i:04}\n"));
+        }
+        let (text, partial) = failure_log_tail(full.clone().into_bytes(), false, 100).unwrap();
+        assert!(partial);
+        assert!(text.len() <= 100, "{}", text.len());
+        assert!(
+            text.starts_with("line "),
+            "cut to a line boundary: {text:?}"
+        );
+        assert!(text.ends_with("line 0999\n"));
+        // An unranged body no longer than the window is the complete log.
+        let (text, partial) = failure_log_tail(b"a\nb\n".to_vec(), false, 4).unwrap();
+        assert_eq!(text, "a\nb\n");
+        assert!(!partial);
+    }
+
+    #[test]
+    fn failure_tail_decodes_non_utf8_lossily_and_ignores_empty_logs() {
+        let (text, _) = failure_log_tail(b"bad \xff byte\n".to_vec(), true, 1024).unwrap();
+        assert_eq!(text, "bad \u{fffd} byte\n");
+        assert!(failure_log_tail(Vec::new(), true, 1024).is_none());
+    }
+
+    // ---- failing-step choice (Q) ---------------------------------------------
+
+    #[test]
+    fn a_failed_step_is_preferred_over_an_earlier_stopped_one() {
+        let steps = vec![
+            step("{1}", "Build", "SUCCESSFUL"),
+            step("{2}", "Integration", "STOPPED"),
+            step("{3}", "Unit", "FAILED"),
+            step("{4}", "Deploy", "STOPPED"),
+        ];
+        assert_eq!(pick_failed_step(&steps).unwrap().name, "Unit");
+        // `ci logs` / `ci tests` use the same choice.
+        assert_eq!(
+            select_step(&steps, None, true, false, false).unwrap().name,
+            "Unit"
+        );
+        assert_eq!(
+            select_step(&steps, None, false, false, true).unwrap().name,
+            "Unit"
+        );
+    }
+
+    #[test]
+    fn a_stopped_step_is_blamed_only_when_nothing_failed() {
+        let steps = vec![
+            step("{1}", "Build", "SUCCESSFUL"),
+            step("{2}", "Test", "STOPPED"),
+        ];
+        assert_eq!(pick_failed_step(&steps).unwrap().name, "Test");
+        assert!(pick_failed_step(&[step("{1}", "Build", "SUCCESSFUL")]).is_none());
+        // An ERROR step counts as a real failure too.
+        let steps = vec![
+            step("{1}", "Test", "STOPPED"),
+            step("{2}", "Deploy", "ERROR"),
+        ];
+        assert_eq!(pick_failed_step(&steps).unwrap().name, "Deploy");
+    }
+
+    // ---- parallel-step detection (P) -----------------------------------------
+
+    #[test]
+    fn only_running_steps_count_as_parallel() {
+        assert!(is_in_progress(&step("{1}", "a", "IN_PROGRESS")));
+        assert!(!is_in_progress(&step("{2}", "b", "PENDING")));
+        assert!(!is_in_progress(&step("{3}", "c", "READY")));
+        assert!(!is_in_progress(&step("{4}", "d", "COMPLETED")));
+    }
+
+    // ---- deadlines and poll failures (I, O) ----------------------------------
+
+    #[test]
+    fn deadline_is_unlimited_for_zero_and_does_not_overflow() {
+        let now = Instant::now();
+        assert!(deadline_after(now, 0).is_none());
+        let soon = deadline_after(now, 5).unwrap();
+        assert!(soon > now);
+        // `Instant + Duration::from_secs(u64::MAX)` panics; this must not.
+        assert!(deadline_after(now, u64::MAX).is_none());
+    }
+
+    #[test]
+    fn poll_failures_abort_on_auth_and_not_found_and_after_a_streak() {
+        let mut n = 0;
+        assert!(poll_failed(BitbucketError::AuthFailed("no".into()), &mut n).is_err());
+        assert!(poll_failed(BitbucketError::NotFound("gone".into()), &mut n).is_err());
+        assert_eq!(n, 0, "fatal failures are not counted");
+
+        let mut n = 0;
+        for _ in 1..MAX_CONSECUTIVE_POLL_FAILURES {
+            let reason = poll_failed(BitbucketError::Other("blip".into()), &mut n).unwrap();
+            assert!(reason.contains("blip"));
+        }
+        let err = poll_failed(BitbucketError::Other("blip".into()), &mut n).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("giving up"), "{text}");
+        assert!(text.contains("blip"), "{text}");
+    }
+
+    // ---- notify message (V) --------------------------------------------------
+
+    #[test]
+    fn notify_message_says_timed_out_instead_of_reached() {
+        let timed_out = watch_notify_message("main", WatchOutcome::TimedOut, "IN_PROGRESS", 90);
+        assert!(timed_out.contains("timed out after 90s"), "{timed_out}");
+        assert!(!timed_out.contains("reached"), "{timed_out}");
+        assert_eq!(
+            watch_notify_message("main", WatchOutcome::Completed, "FAILED", 0),
+            "pipeline for 'main' reached FAILED"
+        );
+        assert!(watch_notify_message("main", WatchOutcome::Paused, "PAUSED", 0).contains("paused"));
+    }
+
+    // ---- trigger variables (S) -----------------------------------------------
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn secured_flag_must_name_a_var() {
+        let err = trigger_variables(&strings(&["A=1"]), &strings(&["B"])).unwrap_err();
+        assert!(matches!(err, BitbucketError::Usage(_)), "{err:?}");
+        assert!(err.to_string().contains("--secured \"B\""), "{err}");
+        // With no --var at all, --secured is just as meaningless.
+        assert!(trigger_variables(&[], &strings(&["B"])).is_err());
+    }
+
+    #[test]
+    fn trigger_variables_marks_only_the_named_keys_secured() {
+        let payload = trigger_variables(&strings(&["A=1", "TOKEN=x=y"]), &strings(&["TOKEN"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload.len(), 2);
+        assert_eq!(payload[0]["key"], "A");
+        assert_eq!(payload[0]["secured"], false);
+        assert_eq!(payload[1]["key"], "TOKEN");
+        assert_eq!(payload[1]["value"], "x=y");
+        assert_eq!(payload[1]["secured"], true);
+        assert!(trigger_variables(&[], &[]).unwrap().is_none());
+        assert!(trigger_variables(&strings(&["novalue"]), &[]).is_err());
+        assert!(trigger_variables(&strings(&["=v"]), &[]).is_err());
     }
 
     // ---- UI formatting tests ------------------------------------------------

@@ -19,6 +19,23 @@ pub struct WebhookOut {
     pub events: Vec<String>,
 }
 
+/// Parse `--events`: a comma-separated list with blanks dropped. The API
+/// requires at least one event, so an empty result is rejected here instead of
+/// being sent.
+fn parse_events(csv: &str) -> Result<Vec<String>> {
+    let events: Vec<String> = csv
+        .split(',')
+        .map(|e| e.trim().to_string())
+        .filter(|e| !e.is_empty())
+        .collect();
+    if events.is_empty() {
+        return Err(BitbucketError::Other(
+            "--events must be a non-empty comma-separated list".into(),
+        ));
+    }
+    Ok(events)
+}
+
 pub async fn list(g: &GlobalArgs) -> Result<()> {
     let repo = resolve_repo(g)?;
     let client = client(g)?;
@@ -97,6 +114,8 @@ pub async fn create(
     secret: Option<&str>,
     secret_stdin: bool,
 ) -> Result<()> {
+    // Validate before any I/O (repo lookup, reading a secret from stdin).
+    let events = parse_events(events_csv)?;
     let repo = resolve_repo(g)?;
     let client = client(g)?;
     // Resolve the secret from stdin when requested so it never appears in
@@ -110,16 +129,6 @@ pub async fn create(
         .then_some(secret_from_stdin.as_deref())
         .flatten()
         .or(secret);
-    let events: Vec<String> = events_csv
-        .split(',')
-        .map(|e| e.trim().to_string())
-        .filter(|e| !e.is_empty())
-        .collect();
-    if events.is_empty() {
-        return Err(BitbucketError::Other(
-            "--events must be a non-empty comma-separated list".into(),
-        ));
-    }
     let spinner = SpinnerGuard::new(make_spinner(g.json, g.quiet));
     spinner.set_message("Creating webhook...");
     let hook = client
@@ -157,14 +166,10 @@ pub async fn update(
     description: Option<&str>,
     active: Option<bool>,
 ) -> Result<()> {
+    // Same validation as `create`: an empty list would be sent as `[]`.
+    let events = events_csv.map(parse_events).transpose()?;
     let repo = resolve_repo(g)?;
     let client = client(g)?;
-    let events: Option<Vec<String>> = events_csv.map(|csv| {
-        csv.split(',')
-            .map(|e| e.trim().to_string())
-            .filter(|e| !e.is_empty())
-            .collect()
-    });
     let spinner = SpinnerGuard::new(make_spinner(g.json, g.quiet));
     spinner.set_message("Updating webhook...");
     let hook = client
@@ -209,4 +214,25 @@ pub async fn delete(g: &GlobalArgs, uid: &str, yes: bool) -> Result<()> {
     let fmt = make_formatter(g);
     let out = serde_json::json!({"deleted": uid});
     fmt.print(&out, &format!("Deleted webhook {uid}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_events_trims_and_drops_blanks() {
+        assert_eq!(
+            parse_events(" repo:push, ,pullrequest:created,").unwrap(),
+            vec!["repo:push", "pullrequest:created"]
+        );
+    }
+
+    #[test]
+    fn parse_events_rejects_an_empty_list() {
+        for csv in ["", " ", ",", " , ,"] {
+            let err = parse_events(csv).unwrap_err().to_string();
+            assert!(err.contains("non-empty"), "{csv:?}: {err}");
+        }
+    }
 }

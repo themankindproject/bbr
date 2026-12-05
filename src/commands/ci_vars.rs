@@ -66,7 +66,7 @@ pub async fn set(
         crate::commands::read_secret_stdin()?
     } else {
         value.map(str::to_string).ok_or_else(|| {
-            BitbucketError::Other("no value provided (use --value <v> or --stdin)".into())
+            BitbucketError::Usage("no value provided (use --value <v> or --stdin)".into())
         })?
     };
     let value: &str = &resolved;
@@ -136,7 +136,7 @@ pub async fn delete(g: &GlobalArgs, key: &str, yes: bool) -> Result<()> {
     let var = vars
         .into_iter()
         .find(|v| v.key == key)
-        .ok_or_else(|| BitbucketError::Other(format!("variable '{}' not found", key)))?;
+        .ok_or_else(|| BitbucketError::NotFound(format!("variable '{}' not found", key)))?;
 
     let what = if var.secured {
         format!(

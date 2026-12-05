@@ -19,35 +19,41 @@ fn client(base: &str) -> BitbucketClient {
 }
 
 #[tokio::test]
-async fn state_all_queries_every_state_and_merges_the_results() {
+async fn state_all_asks_the_server_for_every_state() {
+    // Without a state filter the API returns OPEN only; `state` is
+    // repeatable, so "all" is one server-sorted, paginated listing.
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/repositories/ws/repo/pullrequests"))
         .respond_with(|req: &Request| {
-            let q = req
+            let states: Vec<String> = req
                 .url
                 .query_pairs()
-                .find(|(k, _)| k == "q")
+                .filter(|(k, _)| k == "state")
                 .map(|(_, v)| v.into_owned())
-                .unwrap_or_default();
-            let (id, state, updated) = if q.contains("MERGED") {
-                (2, "MERGED", "2026-02-01T00:00:00Z")
-            } else if q.contains("DECLINED") {
-                (3, "DECLINED", "2026-03-01T00:00:00Z")
-            } else {
-                (1, "OPEN", "2026-01-01T00:00:00Z")
-            };
-            ResponseTemplate::new(200).set_body_json(json!({
-                "size": 1,
-                "values": [{
-                    "id": id,
-                    "state": state,
-                    "updated_on": updated,
-                    "source": {"branch": {"name": "feature"}},
-                    "destination": {"branch": {"name": "main"}}
-                }]
-            }))
+                .collect();
+            for state in ["OPEN", "MERGED", "DECLINED"] {
+                assert!(states.iter().any(|s| s == state), "{states:?}");
+            }
+            assert!(
+                !req.url.query_pairs().any(|(k, _)| k == "q"),
+                "no state clause narrows the listing"
+            );
+            let values: Vec<serde_json::Value> = [3u64, 2, 1]
+                .iter()
+                .map(|&id| {
+                    let state = ["", "OPEN", "MERGED", "DECLINED"][id as usize];
+                    json!({
+                        "id": id,
+                        "state": state,
+                        "source": {"branch": {"name": "feature"}},
+                        "destination": {"branch": {"name": "main"}}
+                    })
+                })
+                .collect();
+            ResponseTemplate::new(200).set_body_json(json!({ "values": values }))
         })
+        .expect(1)
         .mount(&server)
         .await;
 
@@ -57,7 +63,7 @@ async fn state_all_queries_every_state_and_merges_the_results() {
         .unwrap();
 
     let ids: Vec<u64> = prs.iter().map(|p| p.id).collect();
-    assert_eq!(ids, vec![3, 2, 1], "all states, newest updated first");
+    assert_eq!(ids, vec![3, 2, 1], "server order is kept");
 }
 
 #[tokio::test]

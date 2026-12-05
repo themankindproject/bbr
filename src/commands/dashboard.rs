@@ -3,7 +3,9 @@
 use crate::api::pr::{Participant, PrState};
 use crate::api::repo::Repository;
 use crate::cli::GlobalArgs;
-use crate::commands::{client, make_formatter, make_spinner, resolve_repo, truncate, SpinnerGuard};
+use crate::commands::{
+    client, make_formatter, make_spinner, resolve_workspace, truncate, SpinnerGuard,
+};
 use crate::error::Result;
 use crate::output::theme::Theme;
 use serde::Serialize;
@@ -58,24 +60,46 @@ fn get_cache_path(workspace: &str) -> Option<std::path::PathBuf> {
     Some(path)
 }
 
-fn read_cached_repos(workspace: &str) -> Option<Vec<Repository>> {
-    let path = get_cache_path(workspace)?;
-    if !path.exists() {
-        return None;
-    }
-    let metadata = std::fs::metadata(&path).ok()?;
-    let modified = metadata.modified().ok()?;
-    let elapsed = modified.elapsed().ok()?;
-    if elapsed.as_secs() > 24 * 3600 {
-        return None; // Cache expired (24h)
-    }
-    let content = std::fs::read_to_string(&path).ok()?;
-    serde_json::from_str(&content).ok()
+/// Repositories are listed most recently updated first, so a stale cache
+/// scans yesterday's active repos; keep it short-lived.
+const REPO_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// The cached repository listing and the limit it was fetched with.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RepoCache {
+    requested: u32,
+    repos: Vec<Repository>,
 }
 
-fn write_cached_repos(workspace: &str, repos: &[Repository]) {
+impl RepoCache {
+    /// Whether this listing answers a request for `wanted` repositories:
+    /// it was fetched with at least that limit, or it already holds every
+    /// repository in the workspace (fewer came back than were requested).
+    fn satisfies(&self, wanted: u32) -> bool {
+        self.requested >= wanted || self.repos.len() < self.requested as usize
+    }
+}
+
+fn read_cached_repos(workspace: &str, wanted: u32) -> Option<Vec<Repository>> {
+    let path = get_cache_path(workspace)?;
+    let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+    if modified.elapsed().ok()? > REPO_CACHE_TTL {
+        return None;
+    }
+    let content = std::fs::read_to_string(&path).ok()?;
+    // Caches written by older versions (a bare list) no longer parse and are
+    // simply refetched.
+    let cache: RepoCache = serde_json::from_str(&content).ok()?;
+    cache.satisfies(wanted).then_some(cache.repos)
+}
+
+fn write_cached_repos(workspace: &str, requested: u32, repos: &[Repository]) {
     if let Some(path) = get_cache_path(workspace) {
-        if let Ok(content) = serde_json::to_string(repos) {
+        let cache = RepoCache {
+            requested,
+            repos: repos.to_vec(),
+        };
+        if let Ok(content) = serde_json::to_string(&cache) {
             let _ = crate::config::write_private(&path, &content);
         }
     }
@@ -87,24 +111,30 @@ pub async fn run_dashboard(
     filter: Option<&str>,
 ) -> Result<()> {
     let client = client(g)?;
-    let repo = resolve_repo(g)?;
-    let ws = &repo.workspace;
+    // Workspace-wide: no repository slug is needed.
+    let ws = &resolve_workspace(g)?;
 
     let spinner = SpinnerGuard::new(make_spinner(g.json, g.quiet));
     spinner.set_message("Fetching current user...");
     let user = client.current_user().await?;
     let my_name = user.display_name.clone();
+    let me = Participant {
+        display_name: user.display_name.clone(),
+        uuid: user.uuid.clone(),
+        nickname: user.nickname.clone(),
+        ..Default::default()
+    };
 
     // Check cache first for repos. The cache must satisfy the requested
     // `--repos` cap; using a 50-repo cache for `--repos 200` silently
     // truncated the scan.
     let wanted = repos_limit.unwrap_or(100);
-    let repos = match read_cached_repos(ws) {
-        Some(cached) if cached.len() >= wanted as usize => cached,
-        _ => {
+    let repos = match read_cached_repos(ws, wanted) {
+        Some(cached) => cached,
+        None => {
             spinner.set_message("Scanning workspace repositories...");
             let fetched = client.list_repos(ws, wanted).await?;
-            write_cached_repos(ws, &fetched);
+            write_cached_repos(ws, wanted, &fetched);
             fetched
         }
     };
@@ -202,19 +232,10 @@ pub async fn run_dashboard(
                 .filter(|r| r.approved)
                 .count();
 
-            let matches_me = |p: &Participant| {
-                if let (Some(u1), Some(u2)) = (&p.uuid, &user.uuid) {
-                    if u1 == u2 {
-                        return true;
-                    }
-                }
-                if let (Some(n1), Some(n2)) = (&p.nickname, &user.nickname) {
-                    if n1 == n2 {
-                        return true;
-                    }
-                }
-                p.display_name == user.display_name
-            };
+            // Participant identity is nested under `user`; same_person reads
+            // either shape and treats a UUID mismatch as decisive (two people
+            // can share a display name).
+            let matches_me = |p: &Participant| me.same_person(p);
 
             let is_author = pr.author.as_ref().is_some_and(matches_me);
 
@@ -224,16 +245,11 @@ pub async fn run_dashboard(
                     .iter()
                     .any(|p| p.role.eq_ignore_ascii_case("REVIEWER") && matches_me(p));
 
+            // Approval state lives on participant entries only.
             let my_approval = pr
-                .reviewers
+                .participants
                 .iter()
-                .find(|r| matches_me(r))
-                .is_some_and(|r| r.is_approved())
-                || pr
-                    .participants
-                    .iter()
-                    .find(|p| matches_me(p))
-                    .is_some_and(|p| p.is_approved());
+                .any(|p| matches_me(p) && p.is_approved());
 
             let d_pr = DashboardPr {
                 repo: slug.clone(),
@@ -377,4 +393,30 @@ fn render_dashboard(out: &DashboardOut) -> String {
     }
 
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repo_cache_serves_only_requests_it_covers() {
+        let repos = |n: usize| -> Vec<Repository> {
+            (0..n)
+                .map(|i| serde_json::from_value(serde_json::json!({"slug": format!("r{i}"), "name": format!("r{i}"), "full_name": format!("ws/r{i}")})).unwrap())
+                .collect()
+        };
+        // Fetched 100, got 100: covers up to 100.
+        let full = RepoCache {
+            requested: 100,
+            repos: repos(100),
+        };
+        assert!(full.satisfies(50) && full.satisfies(100) && !full.satisfies(200));
+        // Fetched 100, got 7: that is the whole workspace, so any request is covered.
+        let small = RepoCache {
+            requested: 100,
+            repos: repos(7),
+        };
+        assert!(small.satisfies(500));
+    }
 }

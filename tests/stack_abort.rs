@@ -246,18 +246,18 @@ async fn unmerged_local_commits_are_not_force_deleted_and_retry_can_finish() {
     get(&s, 101, "DECLINED").await;
     delete(&s, "feature-0", 204).await;
     let out = f.abort(&s);
-    assert_eq!(out.status.code(), Some(1));
+    // The abort completes: the unmerged local branch is kept (never force
+    // deleted) and reported, instead of failing after the remote changes.
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     f.assert_branch("feature-0");
-    assert_eq!(f.config().find_stack("work").unwrap().prs.len(), 1);
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["branches_kept"], json!(["feature-0"]));
+    assert!(f.config().find_stack("work").is_none());
     s.verify().await;
-    s.reset().await;
-    // Simulate an explicit user decision to retain the commit elsewhere and remove the branch.
-    f.git(&["branch", "backup", "feature-0"]);
-    f.git(&["branch", "-D", "feature-0"]);
-    get(&s, 101, "DECLINED").await;
-    delete(&s, "feature-0", 404).await;
-    assert!(f.abort(&s).status.success());
-    f.assert_branch("backup");
 }
 
 #[tokio::test]
@@ -286,9 +286,15 @@ async fn tracked_unmerged_branch_is_retained_even_when_upstream_contains_commits
     get(&s, 101, "DECLINED").await;
     delete(&s, "feature-0", 204).await;
     let out = f.abort(&s);
-    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // A stale upstream must not license deleting unmerged local commits.
     f.assert_branch("feature-0");
-    assert_eq!(f.config().find_stack("work").unwrap().prs.len(), 1);
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["branches_kept"], json!(["feature-0"]));
 }
 
 #[tokio::test]
@@ -662,7 +668,8 @@ async fn rebase_rejects_revision_syntax_in_stack_file_before_touching_git() {
     f.save(&cfg);
     let head_before = f.stdout(&["rev-parse", "feature-0"]);
     let out = f.run(&s, &["rebase"]);
-    assert_eq!(out.status.code(), Some(1));
+    // An invalid branch name is invalid input (usage error).
+    assert_eq!(out.status.code(), Some(64));
     assert!(out.stdout.is_empty(), "rejected before any step ran");
     assert_eq!(f.stdout(&["rev-parse", "feature-0"]), head_before);
     assert_eq!(f.stdout(&["rev-parse", "--abbrev-ref", "HEAD"]), "main");

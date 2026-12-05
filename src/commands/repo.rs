@@ -4,10 +4,10 @@ use serde::Serialize;
 
 use crate::cli::GlobalArgs;
 use crate::commands::{
-    aborted, client, confirm_destructive, make_formatter, make_spinner, resolve_repo,
-    table_or_empty, truncate, SpinnerGuard,
+    aborted, client, confirm_destructive, current_head, current_repo, make_formatter, make_spinner,
+    resolve_repo, resolve_workspace, table_or_empty, truncate, SpinnerGuard,
 };
-use crate::error::Result;
+use crate::error::{BitbucketError, Result};
 use crate::output::table::Table;
 
 #[derive(Debug, Serialize)]
@@ -144,15 +144,51 @@ pub async fn list_tags(g: &GlobalArgs, limit: u32) -> Result<()> {
     fmt.print(&tags, &human)
 }
 
-pub async fn list_commits(g: &GlobalArgs, branch: Option<&str>, limit: u32) -> Result<()> {
+/// Branch whose commits `repo commits` lists.
+///
+/// An explicit `--branch` always wins. Otherwise the checked-out git branch is
+/// used, but only when the target repository *is* the local checkout (a
+/// `--workspace`/`--slug` override pointing elsewhere has unrelated branches).
+/// With no usable branch (detached HEAD, not in a checkout, other repo) this is
+/// `None` and the API returns commits from all branches.
+fn commits_branch(
+    explicit: Option<&str>,
+    target: &crate::git::RepoIdentity,
+    local_repo: Option<crate::git::RepoIdentity>,
+    local_branch: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if let Some(branch) = explicit {
+        return Some(branch.to_string());
+    }
+    if local_repo.as_ref() == Some(target) {
+        return local_branch();
+    }
+    None
+}
+
+pub async fn list_commits(g: &GlobalArgs, explicit_branch: Option<&str>, limit: u32) -> Result<()> {
     let repo = resolve_repo(g)?;
     let client = client(g)?;
+    let branch = commits_branch(explicit_branch, &repo, current_repo().ok(), || {
+        current_head().ok().map(|h| h.branch)
+    });
+    // The branch came from the local checkout, not from `--branch`.
+    let defaulted = explicit_branch.is_none() && branch.is_some();
 
     let spinner = SpinnerGuard::new(make_spinner(g.json, g.quiet));
     spinner.set_message("Fetching commits...");
     let commits: Vec<CommitOut> = client
-        .list_commits(&repo.workspace, &repo.slug, branch, limit)
-        .await?
+        .list_commits(&repo.workspace, &repo.slug, branch.as_deref(), limit)
+        .await
+        .map_err(|e| match (e, branch.as_deref()) {
+            (BitbucketError::NotFound(msg), Some(b)) if defaulted => {
+                BitbucketError::NotFound(format!(
+                    "{msg}\n  the current git branch '{b}' may not exist on the remote; \
+                     pass --branch <name>"
+                ))
+            }
+            (e, _) => e,
+        })?
         .into_iter()
         .map(|c| CommitOut {
             hash: c.hash,
@@ -177,6 +213,11 @@ pub async fn list_commits(g: &GlobalArgs, branch: Option<&str>, limit: u32) -> R
     fmt.print(&commits, &human)
 }
 
+/// Message for the removed `--enable-issues` flag of `repo create`.
+const ENABLE_ISSUES_REMOVED: &str = "--enable-issues is no longer supported: Bitbucket Cloud \
+     removed its issue tracker (UI and API) on 2026-08-20; track issues in Jira instead. \
+     Re-run without the flag.";
+
 pub async fn create(
     g: &GlobalArgs,
     slug: &str,
@@ -186,13 +227,19 @@ pub async fn create(
     enable_issues: bool,
 ) -> Result<()> {
     crate::git::validate_repo_segment("repository slug", slug)?;
-    let ws = resolve_repo(g)?.workspace;
+    // The tracker no longer exists, so the request cannot be honored: refuse
+    // before creating anything rather than silently dropping it.
+    if enable_issues {
+        return Err(BitbucketError::Usage(ENABLE_ISSUES_REMOVED.into()));
+    }
+    // Only the workspace is needed; the target repository does not exist yet.
+    let ws = resolve_workspace(g)?;
     let client = client(g)?;
 
     let spinner = SpinnerGuard::new(make_spinner(g.json, g.quiet));
     spinner.set_message("Creating repository...");
     let repo = client
-        .create_repo(&ws, slug, is_private, description, language, enable_issues)
+        .create_repo(&ws, slug, is_private, description, language)
         .await?;
     spinner.finish();
 
@@ -222,7 +269,7 @@ pub async fn create(
 
 pub async fn delete(g: &GlobalArgs, slug: &str, yes: bool) -> Result<()> {
     crate::git::validate_repo_segment("repository slug", slug)?;
-    let ws = resolve_repo(g)?.workspace;
+    let ws = resolve_workspace(g)?;
     let client = client(g)?;
 
     if !confirm_destructive(
@@ -395,10 +442,12 @@ pub async fn permissions(g: &GlobalArgs) -> Result<()> {
         table = table.add_row(["User".into(), name.to_string(), u.permission.clone()]);
     }
     for g in &groups {
+        // Groups carry `name`, `slug` and `full_slug` (no `display_name`).
         let name = g
-            .display_name
-            .as_deref()
-            .or_else(|| g.group.as_ref().and_then(|grp| grp.display_name.as_deref()))
+            .group
+            .as_ref()
+            .and_then(|grp| grp.label())
+            .or(g.slug.as_deref().filter(|s| !s.trim().is_empty()))
             .unwrap_or("unknown");
         table = table.add_row(["Group".into(), name.to_string(), g.permission.clone()]);
     }
@@ -561,6 +610,41 @@ mod tests {
         let json = serde_json::to_value(out).unwrap();
         assert_eq!(json["hash"], "abc123");
         assert_eq!(json["message"], "fix bug");
+    }
+
+    fn id(workspace: &str, slug: &str) -> crate::git::RepoIdentity {
+        crate::git::RepoIdentity {
+            workspace: workspace.into(),
+            slug: slug.into(),
+        }
+    }
+
+    #[test]
+    fn commits_default_to_the_checked_out_branch_of_the_target_repo() {
+        let target = id("ws", "repo");
+        // Explicit --branch always wins, without consulting git.
+        assert_eq!(
+            commits_branch(Some("main"), &target, None, || unreachable!()),
+            Some("main".into())
+        );
+        // Target is the local checkout: use its current branch.
+        assert_eq!(
+            commits_branch(None, &target, Some(id("ws", "repo")), || Some(
+                "feat/x".into()
+            )),
+            Some("feat/x".into())
+        );
+        // Detached HEAD: nothing to default to (all branches).
+        assert_eq!(
+            commits_branch(None, &target, Some(id("ws", "repo")), || None),
+            None
+        );
+        // Target is another repo, or there is no checkout: all branches.
+        assert_eq!(
+            commits_branch(None, &target, Some(id("ws", "other")), || unreachable!()),
+            None
+        );
+        assert_eq!(commits_branch(None, &target, None, || unreachable!()), None);
     }
 
     #[test]

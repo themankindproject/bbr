@@ -114,3 +114,79 @@ async fn json_output_keeps_exact_remote_text() {
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(value["title"], format!("Title {OSC52}{CLEAR}end"));
 }
+
+const PRIVATE_CSI: &str = "\u{1b}[>4;2m\u{1b}[?1m";
+
+#[tokio::test]
+async fn private_parameter_csi_sequences_in_titles_are_removed() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repositories/ws/repo/pullrequests/9"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 9,
+            "state": "OPEN",
+            "title": format!("Title {PRIVATE_CSI}end"),
+            "source": {"branch": {"name": "feature"}},
+            "destination": {"branch": {"name": "main"}},
+            "author": {"display_name": "Mallory"},
+            "links": {"html": {"href": "https://bitbucket.org/ws/repo/pull-requests/9"}}
+        })))
+        .mount(&server)
+        .await;
+    let out = bbr(&server, &["pr", "view", "9", "--no-pager"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Title") && stdout.contains("end"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("\u{1b}[>"),
+        "private CSI survived: {stdout:?}"
+    );
+    assert!(
+        !stdout.contains("\u{1b}[?"),
+        "private CSI survived: {stdout:?}"
+    );
+}
+
+#[tokio::test]
+async fn api_error_text_cannot_write_escape_sequences_to_stderr() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/hostile"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "error": {"message": format!("denied {OSC52}{CLEAR}{PRIVATE_CSI} done")}
+        })))
+        .mount(&server)
+        .await;
+
+    // Human error output: sanitized (the theme's own SGR colors may remain).
+    let out = bbr(&server, &["api", "GET", "/hostile"]);
+    assert_eq!(out.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("denied") && stderr.contains("done"),
+        "{stderr}"
+    );
+    assert_no_live_escapes(&stderr);
+    assert!(
+        !stderr.contains("\u{1b}[>") && !stderr.contains("\u{1b}[?"),
+        "{stderr:?}"
+    );
+
+    // JSON error output: serde escapes control bytes, so stderr holds no raw ESC.
+    let out = bbr(&server, &["--json", "api", "GET", "/hostile"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(!out.stderr.contains(&0x1b), "raw ESC in JSON error output");
+    assert!(!out.stderr.contains(&0x07), "raw BEL in JSON error output");
+    let error: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert!(error["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("denied"));
+}

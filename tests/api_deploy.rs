@@ -1,4 +1,5 @@
-//! Integration tests for the deployment fetch / environment-history endpoints.
+//! Integration tests for the deployment fetch / list endpoints and the
+//! deployment state shape.
 
 use serde_json::json;
 use wiremock::matchers::{method, path, path_regex};
@@ -76,26 +77,65 @@ async fn get_deployment_404_maps_to_not_found() {
     );
 }
 
+/// The documented shape of a finished deployment: the state is `COMPLETED`
+/// and the outcome lives in `state.status`.
 #[tokio::test]
-async fn list_deployments_for_environment_returns_values() {
+async fn completed_deployment_reports_its_outcome_from_state_status() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path(
-            "/repositories/ws/slug/deployments_config/environments/%7Benv-1%7D/changes",
-        ))
+        .and(path("/repositories/ws/slug/deployments/%7Bdep-ok%7D"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "uuid": "{dep-ok}",
+            "state": {
+                "type": "deployment_state_completed",
+                "name": "COMPLETED",
+                "status": {"type": "deployment_state_completed_status_successful", "name": "SUCCESSFUL"},
+                "url": "https://bitbucket.org/ws/slug/pipelines/results/7"
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repositories/ws/slug/deployments/%7Bdep-bad%7D"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "uuid": "{dep-bad}",
+            "state": {
+                "name": "COMPLETED",
+                "status": {"name": "FAILED"}
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let c = client(&server.uri()).await;
+    let ok = c.get_deployment("ws", "slug", "{dep-ok}").await.unwrap();
+    let bad = c.get_deployment("ws", "slug", "{dep-bad}").await.unwrap();
+    assert_eq!(ok.state.name, "COMPLETED");
+    assert_eq!(ok.state.effective_state(), "SUCCESSFUL");
+    assert_eq!(bad.state.name, "COMPLETED");
+    assert_eq!(bad.state.effective_state(), "FAILED");
+}
+
+#[tokio::test]
+async fn list_deployments_accepts_both_the_documented_and_the_legacy_state_shape() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repositories/ws/slug/deployments"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "values": [
                 {
-                    "uuid": "{newest}",
-                    "state": {"name": "SUCCESSFUL"},
-                    "environment": {"uuid": "{env-1}", "name": "production"},
-                    "deployable": {"commit": {"hash": "newhash111"}}
+                    "uuid": "{documented}",
+                    "state": {"name": "COMPLETED", "status": {"name": "STOPPED"}},
+                    "environment": {"uuid": "{env-1}", "name": "production"}
                 },
                 {
-                    "uuid": "{older}",
+                    "uuid": "{legacy}",
                     "state": {"name": "SUCCESSFUL"},
-                    "environment": {"uuid": "{env-1}", "name": "production"},
-                    "deployable": {"commit": {"hash": "oldhash222"}}
+                    "environment": {"uuid": "{env-1}", "name": "production"}
+                },
+                {
+                    "uuid": "{running}",
+                    "state": {"name": "IN_PROGRESS"}
                 }
             ]
         })))
@@ -103,20 +143,7 @@ async fn list_deployments_for_environment_returns_values() {
         .await;
 
     let c = client(&server.uri()).await;
-    let deps = c
-        .list_deployments_for_environment("ws", "slug", "{env-1}", 50)
-        .await
-        .unwrap();
-    assert_eq!(deps.len(), 2);
-    assert_eq!(deps[0].uuid, "{newest}");
-    assert_eq!(deps[1].uuid, "{older}");
-    assert_eq!(
-        deps[1]
-            .deployable
-            .as_ref()
-            .and_then(|d| d.commit.as_ref())
-            .unwrap()
-            .hash,
-        "oldhash222"
-    );
+    let deps = c.list_deployments("ws", "slug", 25).await.unwrap();
+    let states: Vec<&str> = deps.iter().map(|d| d.state.effective_state()).collect();
+    assert_eq!(states, ["STOPPED", "SUCCESSFUL", "IN_PROGRESS"]);
 }

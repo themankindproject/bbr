@@ -8,6 +8,7 @@ use crate::commands::{
     resolve_repo, SpinnerGuard,
 };
 use crate::error::{BitbucketError, Result};
+use crate::output::sanitize_human_output;
 use crate::output::table::Table;
 use crate::output::theme::Theme;
 use serde::Serialize;
@@ -90,12 +91,44 @@ fn finish_batch(g: &GlobalArgs, result: BatchResult, noun: &str) -> Result<()> {
 /// Count distinct approvals from the merged reviewer/participant view,
 /// deduplicated per person. Bitbucket records web-UI approvals from
 /// non-reviewers as role=PARTICIPANT, so counting reviewers only would miss
-/// them and skip approved PRs.
+/// them and skip approved PRs. The author's own approval does not count.
 fn approval_count(pr: &crate::api::pr::PullRequest) -> usize {
+    let author = pr.author.as_ref();
     pr.reviewer_summaries()
         .iter()
         .filter(|r| r.approved)
+        .filter(|r| {
+            let Some(author) = author else { return true };
+            let reviewer = crate::api::pr::Participant {
+                display_name: r.display_name.clone(),
+                uuid: r.uuid.clone(),
+                ..Default::default()
+            };
+            !author.same_person(&reviewer)
+        })
         .count()
+}
+
+/// Why an open PR is not (or no longer) eligible for an automatic merge.
+/// Shared by planning and the pre-merge re-check so the plan never lists a
+/// PR the re-check would reject.
+fn merge_eligibility_failure(
+    pr: &crate::api::pr::PullRequest,
+    min_approvals: u32,
+) -> Option<String> {
+    if pr.draft {
+        return Some("PR was marked as draft".into());
+    }
+    if pr.reviewer_summaries().iter().any(|r| r.changes_requested) {
+        return Some("changes were requested".into());
+    }
+    let approvals = approval_count(pr);
+    if approvals < min_approvals as usize {
+        return Some(format!(
+            "approvals dropped to {approvals} (need {min_approvals})"
+        ));
+    }
+    None
 }
 
 /// Re-check a planned merge against the PR's current state.
@@ -111,22 +144,8 @@ fn merge_precondition_failure(
     if !current.state.eq_ignore_ascii_case("OPEN") {
         return Some(format!("PR is now {}", current.state));
     }
-    if current.draft {
-        return Some("PR was marked as draft".into());
-    }
-    if current
-        .reviewers
-        .iter()
-        .chain(current.participants.iter())
-        .any(|p| p.is_changes_requested())
-    {
-        return Some("changes were requested".into());
-    }
-    let approvals = approval_count(current);
-    if approvals < min_approvals as usize {
-        return Some(format!(
-            "approvals dropped to {approvals} (need {min_approvals})"
-        ));
+    if let Some(reason) = merge_eligibility_failure(current, min_approvals) {
+        return Some(reason);
     }
     if current.source_branch() != act.source || current.destination_branch() != act.destination {
         return Some(format!(
@@ -183,14 +202,10 @@ pub async fn merge_approved(
     let mut approved_actions = Vec::new();
 
     for pr in prs {
-        // Never auto-merge drafts.
-        if pr.draft {
-            continue;
-        }
-        let approval_count = approval_count(&pr);
-        let is_approved = approval_count >= min_approvals as usize;
-
-        if is_approved {
+        // Never auto-merge drafts, PRs with changes requested, or PRs short
+        // of the approval threshold.
+        if merge_eligibility_failure(&pr, min_approvals).is_none() {
+            let approval_count = approval_count(&pr);
             approved_actions.push(MergeAction {
                 pr_id: pr.id,
                 title: pr.title.clone(),
@@ -239,11 +254,12 @@ pub async fn merge_approved(
         let mut table =
             Table::new().headers(["PR ID", "Title", "Source", "Destination", "Approvals"]);
         for act in &approved_actions {
+            // Titles and branch names are remote-controlled text.
             table = table.add_row([
                 act.pr_id.to_string(),
-                act.title.clone(),
-                act.source.clone(),
-                act.destination.clone(),
+                sanitize_human_output(&act.title).into_owned(),
+                sanitize_human_output(&act.source).into_owned(),
+                sanitize_human_output(&act.destination).into_owned(),
                 act.approvals.to_string(),
             ]);
         }
@@ -300,11 +316,10 @@ pub async fn merge_approved(
         }
         run_spinner.set_message(format!("Merging PR #{}...", act.pr_id));
         let merge_req = MergePrRequest {
-            close_source_branch: if close_source_branch {
-                Some(true)
-            } else {
-                None
-            },
+            // Explicit `false`: an omitted field falls back to the value the
+            // PR was created with, but source branches are documented to
+            // survive unless --close-source-branch is given.
+            close_source_branch: Some(close_source_branch),
             merge_strategy: strategy.map(|s| s.to_string()),
             message: None,
         };
@@ -312,6 +327,16 @@ pub async fn merge_approved(
             .merge_pr(&repo.workspace, slug, act.pr_id, Some(&merge_req))
             .await
         {
+            Ok(pr) if !pr.state.eq_ignore_ascii_case("MERGED") => {
+                succeeded.push(BatchActionOutcome {
+                    id: act.pr_id.to_string(),
+                    description: format!(
+                        "PR #{} merge accepted but not completed yet (state {}; possibly queued)",
+                        act.pr_id, pr.state
+                    ),
+                    error: None,
+                })
+            }
             Ok(_) => succeeded.push(BatchActionOutcome {
                 id: act.pr_id.to_string(),
                 description: format!("PR #{} merged successfully", act.pr_id),
@@ -356,16 +381,22 @@ pub async fn rerun_failed(
         .list_pipelines(&repo.workspace, slug, branch_filter, 50)
         .await?;
 
-    // Keep the latest pipeline per branch
-    let mut latest_by_branch = std::collections::HashMap::new();
-    for p in pipelines {
-        if let Some(branch) = &p.target.ref_name {
-            latest_by_branch.entry(branch.clone()).or_insert(p);
-        }
-    }
+    // Keep the latest pipeline per branch. The listing is newest first; keep
+    // that order so the plan (and which entries --max keeps) is the same
+    // between --dry-run and the real run.
+    let mut seen_branches = std::collections::HashSet::new();
+    let latest_by_branch: Vec<_> = pipelines
+        .into_iter()
+        .filter(|p| {
+            p.target
+                .ref_name
+                .as_ref()
+                .is_some_and(|branch| seen_branches.insert(branch.clone()))
+        })
+        .collect();
 
     let mut failed_actions = Vec::new();
-    for (_, p) in latest_by_branch {
+    for p in latest_by_branch {
         if p.state_name().eq_ignore_ascii_case("FAILED")
             || p.state_name().eq_ignore_ascii_case("ERROR")
         {
@@ -416,7 +447,10 @@ pub async fn rerun_failed(
         for act in &failed_actions {
             table = table.add_row([
                 act.build_number.to_string(),
-                act.branch.clone().unwrap_or_else(|| "unknown".to_string()),
+                act.branch.as_deref().map_or_else(
+                    || "unknown".to_string(),
+                    |b| sanitize_human_output(b).into_owned(),
+                ),
                 act.state.clone(),
                 act.pipeline_uuid.clone(),
             ]);
@@ -505,7 +539,7 @@ pub async fn cleanup_merged_branches(
             &repo.workspace,
             slug,
             PrState::Merged,
-            500,
+            1000,
             None,
             None,
             None,
@@ -513,41 +547,81 @@ pub async fn cleanup_merged_branches(
             None,
         )
         .await?;
-    let merged_heads: std::collections::HashMap<String, String> = merged_prs
-        .iter()
-        .filter_map(|pr| {
-            let branch = pr.source_branch();
-            let commit = pr.source.commit.as_ref()?.hash.clone();
-            (!branch.is_empty()).then(|| (branch.to_string(), commit))
-        })
-        .collect();
+    // A branch name can be merged several times (reused branches): keep every
+    // merged head, not just one of them.
+    let mut merged_heads: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for pr in &merged_prs {
+        let branch = pr.source_branch();
+        if let Some(commit) = pr.source.commit.as_ref() {
+            if !branch.is_empty() {
+                merged_heads
+                    .entry(branch.to_string())
+                    .or_default()
+                    .push(commit.hash.clone());
+            }
+        }
+    }
 
-    spinner.set_message("Listing remote branches...");
-    let branches = client.list_branches(&repo.workspace, slug, 100).await?;
+    // Never delete the repository's main branch or a branch that open pull
+    // requests merge into (e.g. a stacked PR's parent).
+    spinner.set_message("Listing open pull requests and branches...");
+    let (repo_info, open_prs, branches) = tokio::try_join!(
+        client.get_repo(&repo.workspace, slug),
+        client.list_prs(
+            &repo.workspace,
+            slug,
+            PrState::Open,
+            1000,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+        client.list_branches(&repo.workspace, slug, 10_000),
+    )?;
+    let mut protected: std::collections::HashSet<String> =
+        ["main", "master", "develop", "production"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+    if let Some(main) = repo_info.mainbranch.as_ref() {
+        protected.insert(main.name.clone());
+    }
+    protected.extend(
+        open_prs
+            .iter()
+            .map(|pr| pr.destination_branch().to_string()),
+    );
 
-    let protected_branches = ["main", "master", "develop", "production"];
     let mut merged_branches: Vec<String> = Vec::new();
     for branch in branches {
-        let is_protected = protected_branches.iter().any(|&p| branch.name == p)
+        let is_protected = protected.contains(&branch.name)
             || branch.name.starts_with("release/")
             || branch.name.starts_with("hotfix/");
-        let Some(merged_hash) = merged_heads.get(&branch.name) else {
+        let Some(merged) = merged_heads.get(&branch.name) else {
             continue;
         };
         if is_protected {
             continue;
         }
+        // An unknown tip is not evidence of a merge.
         let head_matches = branch
             .target
             .as_ref()
-            .map(|t| t.hash == *merged_hash)
-            .unwrap_or(true);
+            .is_some_and(|t| merged.iter().any(|h| same_commit(&t.hash, h)));
         if head_matches {
             merged_branches.push(branch.name);
         }
     }
 
     spinner.finish();
+
+    // Local deletions act on the git repository in the working directory,
+    // which is only meaningful when it is the repository being cleaned up.
+    let local_is_target = crate::commands::current_repo()
+        .is_ok_and(|local| local.workspace == repo.workspace && local.slug == slug);
 
     // Apply --max safety cap to branches, then expand each branch into its
     // local/remote actions together. Truncating the expanded list could delete
@@ -567,7 +641,7 @@ pub async fn cleanup_merged_branches(
 
     let mut cleanup_actions = Vec::new();
     for branch_name in merged_branches {
-        if crate::git::local_branch_exists(&branch_name) {
+        if local_is_target && crate::git::local_branch_exists(&branch_name) {
             cleanup_actions.push(CleanupAction {
                 branch_name: branch_name.clone(),
                 is_remote: false,
@@ -602,7 +676,10 @@ pub async fn cleanup_merged_branches(
         let mut table = Table::new().headers(["Branch Name", "Scope"]);
         for act in &cleanup_actions {
             let scope = if act.is_remote { "Remote" } else { "Local" };
-            table = table.add_row([act.branch_name.clone(), scope.to_string()]);
+            table = table.add_row([
+                sanitize_human_output(&act.branch_name).into_owned(),
+                scope.to_string(),
+            ]);
         }
         eprintln!("{}", table.render());
     }
@@ -674,6 +751,22 @@ pub async fn cleanup_merged_branches(
     run_spinner.finish();
 
     finish_batch(g, BatchResult { succeeded, failed }, "branch deletions")
+}
+
+/// Whether two commit hashes name the same commit. Bitbucket abbreviates
+/// pull-request commit hashes (12 hex digits) while branch tips are full
+/// SHAs, so a hash matches when one is a prefix of the other (at least 7
+/// digits, case-insensitive).
+fn same_commit(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim().to_ascii_lowercase(), b.trim().to_ascii_lowercase());
+    let (short, long) = if a.len() <= b.len() {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    short.len() >= 7
+        && short.bytes().all(|c| c.is_ascii_hexdigit())
+        && long.starts_with(short.as_str())
 }
 
 fn render_results(res: &BatchResult) -> String {
